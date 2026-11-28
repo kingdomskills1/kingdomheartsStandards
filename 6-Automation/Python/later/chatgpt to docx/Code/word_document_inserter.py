@@ -79,6 +79,44 @@ class WordDocumentInserter:
             self._word_call(lambda: rng.Collapse(WD_COLLAPSE_END))
         return rng
 
+    def _preserve_mixed_paragraph_fonts(self, source_paragraph, destination_doc, destination_start):
+        source_range = self._word_call(lambda: source_paragraph.Range)
+        source_start = self._word_call(lambda: source_range.Start)
+        characters = self._word_call(lambda: source_range.Characters)
+        character_count = self._word_call(lambda: characters.Count)
+        segment_start = None
+        segment_end = None
+        segment_font = None
+
+        def apply_segment():
+            destination_range = self._word_call(
+                lambda: destination_doc.Range(
+                    destination_start + segment_start,
+                    destination_start + segment_end,
+                )
+            )
+            self._word_call(
+                lambda: setattr(destination_range.Font, "Name", segment_font)
+            )
+
+        for index in range(1, character_count + 1):
+            character = self._word_call(lambda: characters(index))
+            start = self._word_call(lambda: character.Start) - source_start
+            end = self._word_call(lambda: character.End) - source_start
+            font_name = self._word_call(lambda: character.Font.Name)
+            if not isinstance(font_name, str) or not font_name:
+                raise RuntimeError("Could not determine a character's source font.")
+
+            if segment_font == font_name and segment_end == start:
+                segment_end = end
+                continue
+            if segment_font is not None:
+                apply_segment()
+            segment_start, segment_end, segment_font = start, end, font_name
+
+        if segment_font is not None:
+            apply_segment()
+
     def _preserve_inserted_fonts(self, source_doc, destination_doc, insertion_start):
         source_count = self._word_call(lambda: source_doc.Paragraphs.Count)
         destination_count = self._word_call(lambda: destination_doc.Paragraphs.Count)
@@ -137,6 +175,20 @@ class WordDocumentInserter:
 
                 if font_start is not None:
                     set_font_range(font_start, source_count, previous_font)
+                for offset, source_font in enumerate(source_fonts, start=1):
+                    if not isinstance(source_font, str) or not source_font:
+                        source_paragraph = self._word_call(
+                            lambda: source_doc.Paragraphs(offset)
+                        )
+                        destination_paragraph = self._word_call(
+                            lambda: inserted_paragraphs(offset)
+                        )
+                        destination_start = self._word_call(
+                            lambda: destination_paragraph.Range.Start
+                        )
+                        self._preserve_mixed_paragraph_fonts(
+                            source_paragraph, destination_doc, destination_start
+                        )
                 return
 
         def word_text_length(text):
@@ -233,6 +285,16 @@ class WordDocumentInserter:
                     lambda: setattr(destination_doc.Range(font_start, font_end).Font,
                                     "Name", previous_font)
                 )
+            for offset, source_font in enumerate(source_fonts):
+                if not isinstance(source_font, str) or not source_font:
+                    destination_start = bulk_destination[
+                        first_destination_paragraph + offset
+                    ][1]
+                    self._preserve_mixed_paragraph_fonts(
+                        self._word_call(lambda: source_doc.Paragraphs(offset + 1)),
+                        destination_doc,
+                        destination_start,
+                    )
             return
 
         destination_paragraphs = []
@@ -257,6 +319,12 @@ class WordDocumentInserter:
             if isinstance(source_font, str) and source_font:
                 paragraph = destination_doc.Paragraphs(first_destination_paragraph + offset + 1)
                 self._word_call(lambda: setattr(paragraph.Range.Font, "Name", source_font))
+            else:
+                self._preserve_mixed_paragraph_fonts(
+                    self._word_call(lambda: source_doc.Paragraphs(offset + 1)),
+                    destination_doc,
+                    destination_paragraphs[first_destination_paragraph + offset][1],
+                )
 
     def _repair_inserted_list_numbering(self, source_path, destination_path, marker):
         word_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
