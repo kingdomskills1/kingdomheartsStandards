@@ -1659,6 +1659,7 @@ class _MathParser:
     ACCENTS = {
         "vec": "\u20d7",
         "overrightarrow": "\u20d7",
+        "overleftrightarrow": "\u20e1",
         "hat": "\u0302",
         "widehat": "\u0302",
         "tilde": "\u0303",
