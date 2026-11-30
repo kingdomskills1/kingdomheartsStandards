@@ -1580,6 +1580,10 @@ class _MathParser:
         "supseteq": "⊇",
         "subsetneq": "⊊",
         "supsetneq": "⊋",
+        "nsubset": "⊄",
+        "nsubseteq": "⊈",
+        "nsupset": "⊅",
+        "nsupseteq": "⊉",
         "cup": "∪",
         "cap": "∩",
         "setminus": "∖",
@@ -1676,6 +1680,24 @@ class _MathParser:
     NARY_COMMANDS = {
         "sum", "prod", "int", "bigcap", "bigcup", "bigvee", "bigwedge",
         "bigoplus", "bigotimes", "coprod",
+    }
+
+    NOT_RELATIONS = {
+        "subset": "⊄",
+        "subseteq": "⊈",
+        "supset": "⊅",
+        "supseteq": "⊉",
+        "in": "∉",
+        "ni": "∌",
+        "le": "≰",
+        "leq": "≰",
+        "ge": "≱",
+        "geq": "≱",
+        "equiv": "≢",
+        "approx": "≉",
+        "cong": "≆",
+        "parallel": "∦",
+        "mid": "∤",
     }
 
     # Function names are typeset upright (plain style), not italic.
@@ -1783,6 +1805,22 @@ class _MathParser:
 
         if token.startswith("\\"):
             command = token[1:]
+            if command == "not":
+                while (
+                    self.position < len(self.tokens)
+                    and self.tokens[self.position].isspace()
+                ):
+                    self.position += 1
+                if (
+                    self.position < len(self.tokens)
+                    and self.tokens[self.position].startswith("\\")
+                ):
+                    relation_token = self.tokens[self.position]
+                    relation = relation_token[1:]
+                    if relation in self.NOT_RELATIONS:
+                        self.position += 1
+                        return _math_run(self.NOT_RELATIONS[relation])
+                return _math_run("¬")
             if command == "left":
                 begin_char = self._read_delimiter()
                 parts = [_merge_nary_bodies(self._sequence({"\\right", "\\middle"}))]
@@ -2812,7 +2850,8 @@ class _TableShot:
 
 
 def _table_signature(text):
-    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+    text = re.sub(r"\\[A-Za-z]+", "", text or "")
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
 
 
 def _dom_table_signature(driver, table):
