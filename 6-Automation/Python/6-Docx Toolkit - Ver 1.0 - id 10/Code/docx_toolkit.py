@@ -3,14 +3,15 @@
 Simple Tkinter-based UI that uses the functions from `docx_toolkit_core.py`.
 """
 from pathlib import Path
-import sys
+import queue
 import re
+import sys
+import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 from docx_toolkit_core import (
     _numbered_heading_indices,
-    extract_headings_from_docx,
     extract_headings_with_sources_from_docx,
     format_source_summary,
     format_sources,
@@ -41,8 +42,31 @@ class HeadingGUI(tk.Tk):
 
         self.folder_path = None
         self.files = []
+        self._background_results = queue.Queue()
 
         self.create_widgets()
+        self.after(50, self._poll_background_results)
+
+    def _run_in_background(self, operation, on_complete):
+        def run():
+            try:
+                result = operation()
+            except Exception as error:
+                self._background_results.put((on_complete, None, error))
+            else:
+                self._background_results.put((on_complete, result, None))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _poll_background_results(self):
+        while True:
+            try:
+                on_complete, result, error = self._background_results.get_nowait()
+            except queue.Empty:
+                break
+            on_complete(result, error)
+
+        self.after(50, self._poll_background_results)
 
     def create_widgets(self):
         frm_top = ttk.Frame(self)
@@ -134,7 +158,12 @@ class HeadingGUI(tk.Tk):
         ttk.Button(heading_buttons, text="Copy", command=self.copy_preview_for_selected_file).pack(side="left", padx=4)
         ttk.Button(heading_buttons, text="Promote", command=self.promote_selected_heading).pack(side="left", padx=(0, 4))
         ttk.Button(heading_buttons, text="Demote", command=self.demote_selected_heading).pack(side="left", padx=4)
-        ttk.Button(heading_buttons, text="Save Changes", command=self.save_heading_changes).pack(side="left", padx=4)
+        self.save_changes_button = ttk.Button(
+            heading_buttons,
+            text="Save Changes",
+            command=self.save_heading_changes,
+        )
+        self.save_changes_button.pack(side="left", padx=4)
 
         ttk.Label(heading_buttons, text="View:").pack(side="left", padx=(12, 4))
         self.view_selection = tk.StringVar(value="Knowledge View")
@@ -304,22 +333,55 @@ class HeadingGUI(tk.Tk):
         if not sel:
             return
         path = self.files[sel[0]]
-        headings = extract_headings_from_docx(path)
-        self.current_numbered = number_headings(headings)
-        self.current_entries = extract_headings_with_sources_from_docx(path)
-        self.original_heading_levels = [
-            entry["level"] for entry in self.current_entries
-        ]
+        self.current_numbered = []
+        self.current_entries = []
+        self.current_sources = []
+        self.original_heading_levels = []
         self.heading_edits = {}
         self.selected_heading_index = None
-        entries = extract_headings_with_sources_from_docx(path)
-        self.current_sources = [
-            source for entry in entries for source in entry["sources"]
-        ]
+        self.txt_preview.delete("1.0", tk.END)
+        self.txt_preview.insert(tk.END, "Loading document...")
         self.txt_sources.delete("1.0", tk.END)
-        self.refresh_heading_preview()
         self.lbl_selected_heading.config(text="Double-click a heading to select it")
-        self.refresh_sources_view()
+
+        def load_entries():
+            return extract_headings_with_sources_from_docx(path)
+
+        def finish_loading(entries, error):
+            selection = self.lst_files.curselection()
+            if (
+                not selection
+                or selection[0] >= len(self.files)
+                or self.files[selection[0]] != path
+            ):
+                return
+
+            if error is not None:
+                self.txt_preview.delete("1.0", tk.END)
+                self.txt_preview.insert(tk.END, "Could not load this document.")
+                messagebox.showerror(
+                    "Document could not be opened",
+                    str(error),
+                    parent=self,
+                )
+                return
+
+            self.current_entries = entries
+            self.current_numbered = number_headings(
+                [(entry["level"], entry["text"]) for entry in entries]
+            )
+            self.original_heading_levels = [
+                entry["level"] for entry in entries
+            ]
+            self.current_sources = [
+                source
+                for entry in entries
+                for source in entry["sources"]
+            ]
+            self.refresh_heading_preview()
+            self.refresh_sources_view()
+
+        self._run_in_background(load_entries, finish_loading)
 
     def refresh_heading_preview(self):
         self.txt_preview.delete("1.0", tk.END)
@@ -593,8 +655,25 @@ class HeadingGUI(tk.Tk):
         if not out_file:
             return
 
-        save_heading_level_changes(source, Path(out_file), self.heading_edits)
-        messagebox.showinfo("Saved", f"Heading changes saved to:\n{out_file}")
+        edits = dict(self.heading_edits)
+        destination = Path(out_file)
+        self.save_changes_button.configure(state="disabled")
+
+        def finish_saving(_result, error):
+            self.save_changes_button.configure(state="normal")
+            if error is not None:
+                messagebox.showerror(
+                    "Save failed",
+                    str(error),
+                    parent=self,
+                )
+                return
+            messagebox.showinfo("Saved", f"Heading changes saved to:\n{out_file}")
+
+        self._run_in_background(
+            lambda: save_heading_level_changes(source, destination, edits),
+            finish_saving,
+        )
 
     def copy_clean_filename(self):
         sel = self.lst_files.curselection()

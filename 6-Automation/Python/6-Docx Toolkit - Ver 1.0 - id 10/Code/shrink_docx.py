@@ -3,6 +3,7 @@
 
 import argparse
 import io
+import queue
 import sys
 import threading
 import tempfile
@@ -283,6 +284,7 @@ def run_gui(parent=None, initial_path=None):
 
     compress_button = ttk.Button(frame, text="Reduce file size")
     compress_button.grid(row=5, column=0, columnspan=4, pady=(2, 0))
+    worker_results = queue.Queue()
 
     def finish(results, failures, error):
         progress.stop()
@@ -343,6 +345,15 @@ def run_gui(parent=None, initial_path=None):
         else:
             messagebox.showinfo("Optimization complete", summary, parent=root)
 
+    def poll_worker_results():
+        try:
+            result = worker_results.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            finish(*result)
+        root.after(50, poll_worker_results)
+
     def start_optimization():
         try:
             dimension = int(max_dimension.get())
@@ -381,14 +392,15 @@ def run_gui(parent=None, initial_path=None):
                         optimize_docx(source, destination, dimension, jpeg_quality)
                     ]
                     failures = []
-            except (OSError, zipfile.BadZipFile, RuntimeError, ValueError) as error:
-                root.after(0, finish, [], [], error)
+            except Exception as error:
+                worker_results.put(([], [], error))
             else:
-                root.after(0, finish, results, failures, None)
+                worker_results.put((results, failures, None))
 
         threading.Thread(target=work, daemon=True).start()
 
     compress_button.configure(command=start_optimization)
+    root.after(50, poll_worker_results)
     if parent is None:
         root.mainloop()
 
