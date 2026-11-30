@@ -157,7 +157,7 @@ def optimize_docx_folder(source_folder, output_folder, max_dimension=1200, quali
     results = []
     failures = []
     for source in sources:
-        destination = output_folder / (source.stem + ".optimized.docx")
+        destination = output_folder / source.name
         try:
             results.append(optimize_docx(source, destination, max_dimension, quality))
         except (OSError, zipfile.BadZipFile, RuntimeError, ValueError) as error:
