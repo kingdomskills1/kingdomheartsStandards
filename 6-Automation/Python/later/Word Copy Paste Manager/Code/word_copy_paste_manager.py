@@ -173,6 +173,18 @@ class WordCopyPasteManager:
         self._word_call(lambda: rng.Collapse(WD_COLLAPSE_END))
         return rng
 
+    def _separate_text_insertion(self, doc, target):
+        start = self._word_call(lambda: target.Start)
+        end = self._word_call(lambda: target.End)
+        insertion_point = self._word_call(lambda: doc.Range(start, start))
+        paragraph = self._word_call(lambda: insertion_point.Paragraphs(1))
+        paragraph_text = self._word_call(lambda: paragraph.Range.Text)
+        if not paragraph_text.rstrip("\r\x07").strip():
+            return target
+
+        self._word_call(lambda: insertion_point.InsertBefore("\r"))
+        return self._word_call(lambda: doc.Range(start + 1, end + 1))
+
     def _preserve_inserted_fonts(self, source_doc, destination_doc, insertion_start):
         source_count = self._word_call(lambda: source_doc.Paragraphs.Count)
         destination_count = self._word_call(lambda: destination_doc.Paragraphs.Count)
@@ -613,6 +625,7 @@ class WordCopyPasteManager:
             destination_doc = self._open_doc(self._word, dst)
 
             target = self._destination_range(destination_doc)
+            target = self._separate_text_insertion(destination_doc, target)
             insertion_start = self._word_call(lambda: target.Start)
             self._word_call(lambda: target.InsertFile(os.path.abspath(src)))
             self._preserve_inserted_fonts(source_doc, destination_doc, insertion_start)
@@ -690,6 +703,8 @@ class WordCopyPasteManager:
             else:
                 target = destination_doc.Content
                 target.Collapse(WD_COLLAPSE_END)
+
+            target = self._separate_text_insertion(destination_doc, target)
 
             # Prefer Word's original-formatting paste to keep paragraph and character
             # formatting, including the original font and style, from the source range.
