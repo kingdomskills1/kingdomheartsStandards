@@ -903,9 +903,59 @@ def _latest_response_record(html):
 
 
 def _image_specs(text, metadata, skipped=None):
-    placeholders = list(
-        re.finditer(r"<AsyncImage(?:Group)?\b[^>]*?/?>", text)
-    )
+    placeholders = list(_IMAGE_PLACEHOLDER_RE.finditer(text))
+    nested_groups = []
+    for placeholder in placeholders:
+        tag = placeholder.group()
+        if not tag.startswith("<AsyncImageGroup") or re.search(r"/\s*>$", tag):
+            continue
+        closing = re.search(
+            r"</AsyncImageGroup\s*>",
+            text[placeholder.end():],
+            re.IGNORECASE,
+        )
+        if closing is None:
+            continue
+        content_start = placeholder.end()
+        content_end = content_start + closing.start()
+        children = [
+            child
+            for child in placeholders
+            if content_start <= child.start() < content_end
+        ]
+        if children:
+            nested_groups.append(
+                (placeholder.start(), content_start, content_end, children)
+            )
+    nested_group_starts = {
+        group_start for group_start, *_rest in nested_groups
+    }
+
+    outer_placeholders = [
+        placeholder
+        for placeholder in placeholders
+        if not any(
+            content_start <= placeholder.start() < content_end
+            for _group_start, content_start, content_end, _children in nested_groups
+        )
+    ]
+    expanded_placeholders = [
+        placeholder
+        for placeholder in outer_placeholders
+        if placeholder.start() not in nested_group_starts
+    ]
+
+    def placeholders_by_type(matches):
+        return {
+            component_type: [
+                placeholder
+                for placeholder in matches
+                if placeholder.group().startswith("<AsyncImageGroup")
+                == (component_type == "async_image_group")
+            ]
+            for component_type in ("async_image", "async_image_group")
+        }
+
     components = (
         metadata.get("genui_components", [])
         if isinstance(metadata, dict)
@@ -920,28 +970,117 @@ def _image_specs(text, metadata, skipped=None):
         ]
         for component_type in ("async_image", "async_image_group")
     }
-    placeholders_by_type = {
-        component_type: [
-            placeholder
-            for placeholder in placeholders
-            if placeholder.group().startswith("<AsyncImageGroup")
-            == (component_type == "async_image_group")
+
+    def image_urls_for(component):
+        return [
+            item.get("url")
+            for item in component.get("safe_urls", [])
+            if isinstance(item, dict)
+            and isinstance(item.get("url"), str)
+            and item["url"].startswith("https://images.openai.com/")
         ]
-        for component_type in components_by_type
-    }
-    if any(
-        len(placeholders_by_type[component_type])
-        != len(components_by_type[component_type])
-        for component_type in components_by_type
-    ):
-        raise ValueError(
-            "The shared reply contains images, but their image data could "
-            "not be matched to the reply. Try sharing the conversation again."
+
+    def preferred_image_url(image_urls):
+        return next(
+            (url for url in image_urls if "purpose=fullsize" in url),
+            next(
+                (url for url in image_urls if "purpose=inline" in url),
+                image_urls[0] if image_urls else None,
+            ),
         )
+
+    image_urls_by_ref = {}
+    for component in components_by_type["async_image"]:
+        url = preferred_image_url(image_urls_for(component))
+        entities = component.get("entities", [])
+        if not url or not isinstance(entities, list):
+            continue
+        for entity in entities:
+            if (
+                isinstance(entity, dict)
+                and entity.get("entity_type") == "image"
+                and isinstance(entity.get("ref"), str)
+            ):
+                image_urls_by_ref.setdefault(entity["ref"], set()).add(url)
+
+    all_placeholders_by_type = placeholders_by_type(placeholders)
+    outer_placeholders_by_type = placeholders_by_type(outer_placeholders)
+    expanded_placeholders_by_type = placeholders_by_type(expanded_placeholders)
+    selected_placeholders_by_type = {}
+    for component_type in components_by_type:
+        matching = next(
+            (
+                candidate[component_type]
+                for candidate in (
+                    all_placeholders_by_type,
+                    outer_placeholders_by_type,
+                    expanded_placeholders_by_type,
+                )
+                if len(candidate[component_type])
+                == len(components_by_type[component_type])
+            ),
+            None,
+        )
+        if matching is None:
+            selected_placeholders_by_type[component_type] = []
+            for placeholder in outer_placeholders_by_type[component_type]:
+                if (
+                    component_type == "async_image_group"
+                    and placeholder.start() in nested_group_starts
+                ):
+                    continue
+                print(
+                    "[images] skipped an image whose data could not be matched "
+                    "to the reply"
+                )
+                if skipped is not None:
+                    skipped.append(
+                        "an image whose data could not be matched to the reply"
+                    )
+        else:
+            selected_placeholders_by_type[component_type] = matching
+    selected_starts = {
+        placeholder.start()
+        for matches in selected_placeholders_by_type.values()
+        for placeholder in matches
+    }
+
+    nested_specs = []
+    for group_start, _content_start, _content_end, children in nested_groups:
+        if group_start in selected_starts:
+            continue
+        for child in children:
+            if child.start() in selected_starts:
+                continue
+            ref_match = re.search(
+                r"""\bref\s*=\s*(?:"([^"]+)"|'([^']+)')""",
+                child.group(),
+            )
+            ref = (
+                next(value for value in ref_match.groups() if value is not None)
+                if ref_match
+                else None
+            )
+            ref_urls = image_urls_by_ref.get(ref, set())
+            if len(ref_urls) == 1:
+                nested_specs.append(
+                    (child.start(), child.group(), next(iter(ref_urls)))
+                )
+                continue
+            print(
+                "[images] skipped an image inside a group with no matching "
+                "image data"
+            )
+            if skipped is not None:
+                skipped.append(
+                    "an image inside a group with no matching image data"
+                )
 
     specs = []
     component_indices = {component_type: 0 for component_type in components_by_type}
     for placeholder in placeholders:
+        if placeholder.start() not in selected_starts:
+            continue
         component_type = (
             "async_image_group"
             if placeholder.group().startswith("<AsyncImageGroup")
@@ -950,14 +1089,7 @@ def _image_specs(text, metadata, skipped=None):
         component_index = component_indices[component_type]
         component_indices[component_type] += 1
         component = components_by_type[component_type][component_index]
-        safe_urls = component.get("safe_urls", [])
-        image_urls = [
-            item.get("url")
-            for item in safe_urls
-            if isinstance(item, dict)
-            and isinstance(item.get("url"), str)
-            and item["url"].startswith("https://images.openai.com/")
-        ]
+        image_urls = image_urls_for(component)
         if component_type == "async_image_group":
             group_urls = (
                 [url for url in image_urls if "purpose=fullsize" in url]
@@ -971,15 +1103,12 @@ def _image_specs(text, metadata, skipped=None):
                 if skipped is not None:
                     skipped.append("an image group with no downloadable images")
                 continue
-            specs.extend((placeholder.group(), url) for url in group_urls)
+            specs.extend(
+                (placeholder.start(), placeholder.group(), url)
+                for url in group_urls
+            )
             continue
-        url = next(
-            (item for item in image_urls if "purpose=fullsize" in item),
-            next(
-                (item for item in image_urls if "purpose=inline" in item),
-                image_urls[0] if image_urls else None,
-            ),
-        )
+        url = preferred_image_url(image_urls)
         if not url:
             # No downloadable file (e.g. an image that expired or was never
             # shared): skip it instead of failing the whole conversion.
@@ -987,8 +1116,37 @@ def _image_specs(text, metadata, skipped=None):
             if skipped is not None:
                 skipped.append("an image with no downloadable file")
             continue
-        specs.append((placeholder.group(), url))
+        specs.append((placeholder.start(), placeholder.group(), url))
+    specs.extend(nested_specs)
+    specs.sort(key=lambda spec: spec[0])
     return specs
+
+
+def _mark_image_placeholders(text, image_specs):
+    originals = {}
+    marked = {}
+    for start, placeholder, _url in image_specs:
+        if start in marked:
+            continue
+        originals[start] = placeholder
+        slot = len(marked)
+        marker = f' data-chatgpt-image-slot="{slot}"'
+        if placeholder.rstrip().endswith("/>"):
+            marker_index = placeholder.rfind("/>")
+        else:
+            marker_index = len(placeholder) - 1
+        marked[start] = (
+            placeholder[:marker_index] + marker + placeholder[marker_index:]
+        )
+
+    for start in sorted(marked, reverse=True):
+        placeholder = originals[start]
+        text = (
+            text[:start]
+            + marked[start]
+            + text[start + len(placeholder):]
+        )
+    return text, marked
 
 
 def _download_shared_image(placeholder, url):
@@ -1029,7 +1187,7 @@ def _fetch_response_record(url):
     response.raise_for_status()
     text, metadata = _latest_response_record(response.text)
     text = _replace_entity_tags(text)
-    return _normalize_image_placeholders(text), metadata
+    return text, metadata
 
 
 def fetch_latest_response_with_images(url, skipped=None):
@@ -1037,12 +1195,18 @@ def fetch_latest_response_with_images(url, skipped=None):
     text, metadata = _fetch_response_record(url)
     images = []
     image_specs = _image_specs(text, metadata, skipped)
+    text, image_slots = _mark_image_placeholders(text, image_specs)
+    text = _normalize_image_placeholders(text)
     if image_specs:
         worker_count = min(4, len(image_specs))
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             futures = [
-                executor.submit(_download_shared_image, placeholder, image_url)
-                for placeholder, image_url in image_specs
+                executor.submit(
+                    _download_shared_image,
+                    image_slots[start],
+                    image_url,
+                )
+                for start, _placeholder, image_url in image_specs
             ]
             for future in futures:
                 try:
@@ -1056,7 +1220,7 @@ def fetch_latest_response_with_images(url, skipped=None):
 
 def fetch_latest_response(url):
     text, _metadata = _fetch_response_record(url)
-    return text
+    return _normalize_image_placeholders(text)
 
 
 def extract_latest_response(html):
@@ -1228,6 +1392,7 @@ def _add_widget_text(document, kind, attributes, inner):
 def _clean_inline_text(text):
     text = _replace_entity_tags(text)
     text = _IMAGE_PLACEHOLDER_RE.sub("", text)
+    text = re.sub(r"</AsyncImageGroup\s*>", "", text, flags=re.IGNORECASE)
     text = _WIDGET_TEXT_RE.sub(
         lambda match: match.group(3)
         + (
