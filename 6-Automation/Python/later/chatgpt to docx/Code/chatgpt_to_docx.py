@@ -64,8 +64,10 @@ _SHARE_BOILERPLATE = (
 )
 
 USER_AGENT = (
+    # ChatGPT serves an incomplete shared page to plain Chrome user agents.
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/{chrome_version} Electron/43.8.10 Safari/537.36"
 )
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 # Plain-text (``` fenced) blocks, e.g. the "Main Classification" tree, are
@@ -165,6 +167,18 @@ def _bind_children_to_process_lifetime():
 
 def _start_chrome_driver():
     driver = webdriver.Chrome(options=_build_chrome_options())
+    browser_version = driver.capabilities.get("browserVersion")
+    if not browser_version:
+        driver.quit()
+        raise RuntimeError("Chrome did not report its browser version.")
+    try:
+        driver.execute_cdp_cmd(
+            "Network.setUserAgentOverride",
+            {"userAgent": USER_AGENT.format(chrome_version=browser_version)},
+        )
+    except Exception:
+        driver.quit()
+        raise
     with _ACTIVE_DRIVERS_LOCK:
         _ACTIVE_DRIVERS.add(driver)
     return driver
@@ -3114,7 +3128,6 @@ def _add_response_text(
     text = _normalize_widget_text(text)
     table_screenshots = list(table_screenshots)
     code_screenshots = list(code_screenshots)
-    had_table_screenshots = any(table_screenshots)
     images_by_placeholder = {}
     for image in images:
         images_by_placeholder.setdefault(image.placeholder, []).append(image)
@@ -3276,10 +3289,6 @@ def _add_response_text(
                     screenshot_data = _take_table_screenshot(table_screenshots, rows)
                     if screenshot_data:
                         _add_table_screenshot(document, rows, screenshot_data)
-                    elif had_table_screenshots:
-                        # this table was not captured from the page: draw it
-                        # from the text so every table still gets its image
-                        _add_table_screenshot(document, rows, None)
                     table = document.add_table(
                         rows=len(rows),
                         cols=max(len(row) for row in rows),
@@ -3466,7 +3475,6 @@ def _build_chrome_options():
     chrome_options.add_argument("--disable-dev-shm-usage")
     chrome_options.add_argument("--log-level=3")
     chrome_options.add_argument("--lang=en-US")
-    chrome_options.add_argument(f"--user-agent={USER_AGENT}")
     chrome_options.add_argument("--disable-blink-features=AutomationControlled")
     chrome_options.add_experimental_option(
         "excludeSwitches", ["enable-logging", "enable-automation"]
@@ -5548,10 +5556,9 @@ class ChatGPTToDocxApp:
                         captured = sum(1 for shot in table_screenshots if shot)
                         warnings.append(
                             f"Captured {captured} of {table_count} table "
-                            "screenshot(s) from the page. They were matched to "
-                            "their tables by content, and the other "
-                            f"{table_count - captured} table image(s) were drawn "
-                            "from the text instead."
+                            "screenshot(s) from the page. The remaining "
+                            f"{table_count - captured} screenshot(s) could not "
+                            "be captured."
                         )
                     if code_count and not any(code_screenshots):
                         warnings.append(

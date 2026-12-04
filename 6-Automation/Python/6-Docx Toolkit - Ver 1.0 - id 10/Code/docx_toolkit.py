@@ -42,6 +42,7 @@ class HeadingGUI(tk.Tk):
 
         self.folder_path = None
         self.files = []
+        self._copy_paste_window = None
         self._background_results = queue.Queue()
 
         self.create_widgets()
@@ -95,24 +96,32 @@ class HeadingGUI(tk.Tk):
 
         frm_left_buttons = ttk.Frame(left_frame)
         frm_left_buttons.pack(fill="x")
+        frm_left_buttons.columnconfigure(0, weight=1, uniform="left_buttons")
+        frm_left_buttons.columnconfigure(1, weight=1, uniform="left_buttons")
 
         ttk.Button(
             frm_left_buttons,
-            text="Copy Clean File Name",
-            command=self.copy_clean_filename
-        ).pack(side="left", padx=4, pady=4)
+            text="Copy Clean\nFile Name",
+            command=self.copy_clean_filename,
+        ).grid(row=0, column=0, sticky="ew", padx=4, pady=4)
 
         ttk.Button(
             frm_left_buttons,
-            text="Copy Clean Folder Name",
-            command=self.copy_clean_folder_name
-        ).pack(side="left", padx=4, pady=4)
+            text="Copy Clean\nFolder Name",
+            command=self.copy_clean_folder_name,
+        ).grid(row=0, column=1, sticky="ew", padx=4, pady=4)
 
         ttk.Button(
             frm_left_buttons,
             text="Resize DOCX",
-            command=self.open_docx_shrinker
-        ).pack(side="left", padx=4, pady=4)
+            command=self.open_docx_shrinker,
+        ).grid(row=1, column=0, sticky="ew", padx=4, pady=4)
+
+        ttk.Button(
+            frm_left_buttons,
+            text="Copy/Paste\nManager",
+            command=self.open_word_copy_paste_manager,
+        ).grid(row=1, column=1, sticky="ew", padx=4, pady=4)
 
         preview_panes = ttk.Panedwindow(right_frame, orient=tk.VERTICAL)
         preview_panes.pack(fill="both", expand=True)
@@ -316,6 +325,29 @@ class HeadingGUI(tk.Tk):
         selected = self.lst_files.curselection()
         initial_path = self.files[selected[0]] if selected else self.folder_path
         run_gui(self, initial_path)
+
+    def open_word_copy_paste_manager(self):
+        if (
+            self._copy_paste_window is not None
+            and self._copy_paste_window.winfo_exists()
+        ):
+            self._copy_paste_window.lift()
+            return
+
+        try:
+            from word_copy_paste_manager import WordCopyPasteManager
+        except ImportError as error:
+            messagebox.showerror(
+                "Copy/Paste Manager unavailable",
+                "The Word Copy/Paste Manager requires Windows, Microsoft Word "
+                "desktop, and pywin32. Install pywin32 with "
+                "'py -m pip install pywin32'.\n\n{}".format(error),
+                parent=self,
+            )
+            return
+
+        self._copy_paste_window = tk.Toplevel(self)
+        WordCopyPasteManager(self._copy_paste_window)
 
     def refresh_file_list(self):
         self.lst_files.delete(0, tk.END)
