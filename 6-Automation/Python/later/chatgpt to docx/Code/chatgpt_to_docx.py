@@ -1029,14 +1029,6 @@ def _image_specs(text, metadata, skipped=None):
                     and placeholder.start() in nested_group_starts
                 ):
                     continue
-                print(
-                    "[images] skipped an image whose data could not be matched "
-                    "to the reply"
-                )
-                if skipped is not None:
-                    skipped.append(
-                        "an image whose data could not be matched to the reply"
-                    )
         else:
             selected_placeholders_by_type[component_type] = matching
     selected_starts = {
@@ -1045,7 +1037,44 @@ def _image_specs(text, metadata, skipped=None):
         for placeholder in matches
     }
 
+    # Build a URL pool so unmatched tags can still be recovered by reply order.
+    # Components and reply tags are generally emitted in the same order, while
+    # nested image groups may not carry a matching ref in their metadata.
+    preferred_urls = []
+    preferred_url_set = set()
+    for component in components_by_type["async_image"]:
+        url = preferred_image_url(image_urls_for(component))
+        if url and url not in preferred_url_set:
+            preferred_urls.append(url)
+            preferred_url_set.add(url)
+
     nested_specs = []
+    consumed_urls = set()
+    fallback_used_starts = set()
+    for placeholder in placeholders:
+        if placeholder.start() not in selected_starts:
+            continue
+        component_type = (
+            "async_image_group"
+            if placeholder.group().startswith("<AsyncImageGroup")
+            else "async_image"
+        )
+        if component_type == "async_image":
+            component_index = sum(
+                1
+                for earlier in placeholders[:placeholders.index(placeholder)]
+                if earlier.group().startswith("<AsyncImage ")
+                and earlier.start() in selected_starts
+            )
+            if component_index < len(components_by_type["async_image"]):
+                url = preferred_image_url(
+                    image_urls_for(
+                        components_by_type["async_image"][component_index]
+                    )
+                )
+                if url:
+                    consumed_urls.add(url)
+
     for group_start, _content_start, _content_end, children in nested_groups:
         if group_start in selected_starts:
             continue
@@ -1063,18 +1092,23 @@ def _image_specs(text, metadata, skipped=None):
             )
             ref_urls = image_urls_by_ref.get(ref, set())
             if len(ref_urls) == 1:
-                nested_specs.append(
-                    (child.start(), child.group(), next(iter(ref_urls)))
-                )
+                url = next(iter(ref_urls))
+                consumed_urls.add(url)
+                nested_specs.append((child.start(), child.group(), url))
                 continue
-            print(
-                "[images] skipped an image inside a group with no matching "
-                "image data"
+            fallback_url = next(
+                (
+                    url
+                    for url in preferred_urls
+                    if url not in consumed_urls
+                ),
+                preferred_urls[0] if preferred_urls else None,
             )
-            if skipped is not None:
-                skipped.append(
-                    "an image inside a group with no matching image data"
-                )
+            if fallback_url:
+                consumed_urls.add(fallback_url)
+                fallback_used_starts.add(child.start())
+                nested_specs.append((child.start(), child.group(), fallback_url))
+                continue
 
     specs = []
     component_indices = {component_type: 0 for component_type in components_by_type}
@@ -1116,8 +1150,39 @@ def _image_specs(text, metadata, skipped=None):
             if skipped is not None:
                 skipped.append("an image with no downloadable file")
             continue
+        consumed_urls.add(url)
         specs.append((placeholder.start(), placeholder.group(), url))
     specs.extend(nested_specs)
+
+    spec_starts = {start for start, _placeholder, _url in specs}
+    for placeholder in placeholders:
+        if placeholder.start() in spec_starts:
+            continue
+        if placeholder.group().startswith("<AsyncImageGroup"):
+            continue
+
+        ref_match = re.search(
+            r"""\bref\s*=\s*(?:"([^"]+)"|'([^']+)')""",
+            placeholder.group(),
+        )
+        ref = (
+            next(value for value in ref_match.groups() if value is not None)
+            if ref_match
+            else None
+        )
+        ref_urls = image_urls_by_ref.get(ref, set())
+        if len(ref_urls) == 1:
+            url = next(iter(ref_urls))
+        else:
+            url = next(
+                (candidate for candidate in preferred_urls
+                 if candidate not in consumed_urls),
+                preferred_urls[0] if preferred_urls else None,
+            )
+        if url:
+            consumed_urls.add(url)
+            specs.append((placeholder.start(), placeholder.group(), url))
+
     specs.sort(key=lambda spec: spec[0])
     return specs
 
