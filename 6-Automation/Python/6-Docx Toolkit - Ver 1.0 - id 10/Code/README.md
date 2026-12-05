@@ -7,6 +7,13 @@ complete Word documents or selected Word content while preserving formatting.
 This feature requires Windows, Microsoft Word desktop, and `pywin32`. Install
 the dependency with `py -m pip install pywin32`.
 
+The **Append** button opens a window where you can choose a folder, select one
+or more image files, and insert them in filename order at the end of a
+destination document. Click an image to preview it; drag the divider to resize
+the preview pane. Press Delete in the image list to remove selected files from
+the folder after confirmation; Enter confirms and Escape cancels. Appending
+images requires Windows, Microsoft Word desktop, and `pywin32`.
+
 ## Project Layout
 
 Run the automation from this Code directory. The project files and supporting modules are contained alongside this README.

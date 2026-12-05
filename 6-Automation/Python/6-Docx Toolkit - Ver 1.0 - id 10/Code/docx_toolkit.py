@@ -43,6 +43,7 @@ class HeadingGUI(tk.Tk):
         self.folder_path = None
         self.files = []
         self._copy_paste_window = None
+        self._append_window = None
         self._background_results = queue.Queue()
 
         self.create_widgets()
@@ -88,40 +89,47 @@ class HeadingGUI(tk.Tk):
         paned.add(left_frame, weight=1)
         paned.add(right_frame, weight=3)
 
-        ttk.Label(left_frame, text=".docx files").pack(anchor="w")
-
-        self.lst_files = tk.Listbox(left_frame, exportselection=False)
-        self.lst_files.pack(fill="both", expand=True)
-        self.lst_files.bind("<<ListboxSelect>>", self.on_file_select)
-
         frm_left_buttons = ttk.Frame(left_frame)
-        frm_left_buttons.pack(fill="x")
-        frm_left_buttons.columnconfigure(0, weight=1, uniform="left_buttons")
-        frm_left_buttons.columnconfigure(1, weight=1, uniform="left_buttons")
+        frm_left_buttons.pack(side="left", fill="y", padx=(0, 4))
 
         ttk.Button(
             frm_left_buttons,
-            text="Copy Clean\nFile Name",
+            text="Copy\nFile Name",
             command=self.copy_clean_filename,
-        ).grid(row=0, column=0, sticky="ew", padx=4, pady=4)
+        ).pack(fill="x", pady=4)
 
         ttk.Button(
             frm_left_buttons,
-            text="Copy Clean\nFolder Name",
+            text="Copy\nFolder Name",
             command=self.copy_clean_folder_name,
-        ).grid(row=0, column=1, sticky="ew", padx=4, pady=4)
+        ).pack(fill="x", pady=4)
 
         ttk.Button(
             frm_left_buttons,
             text="Resize DOCX",
             command=self.open_docx_shrinker,
-        ).grid(row=1, column=0, sticky="ew", padx=4, pady=4)
+        ).pack(fill="x", pady=4)
 
         ttk.Button(
             frm_left_buttons,
-            text="Copy/Paste\nManager",
+            text="Copy/Paste",
             command=self.open_word_copy_paste_manager,
-        ).grid(row=1, column=1, sticky="ew", padx=4, pady=4)
+        ).pack(fill="x", pady=4)
+
+        ttk.Button(
+            frm_left_buttons,
+            text="Append",
+            command=self.open_append_document_manager,
+        ).pack(fill="x", pady=4)
+
+        files_frame = ttk.Frame(left_frame)
+        files_frame.pack(side="left", fill="both", expand=True)
+
+        ttk.Label(files_frame, text=".docx files").pack(anchor="w")
+
+        self.lst_files = tk.Listbox(files_frame, exportselection=False)
+        self.lst_files.pack(fill="both", expand=True)
+        self.lst_files.bind("<<ListboxSelect>>", self.on_file_select)
 
         preview_panes = ttk.Panedwindow(right_frame, orient=tk.VERTICAL)
         preview_panes.pack(fill="both", expand=True)
@@ -347,7 +355,29 @@ class HeadingGUI(tk.Tk):
             return
 
         self._copy_paste_window = tk.Toplevel(self)
+        self._copy_paste_window.transient(self)
         WordCopyPasteManager(self._copy_paste_window)
+
+    def open_append_document_manager(self):
+        if self._append_window is not None and self._append_window.winfo_exists():
+            self._append_window.lift()
+            return
+
+        try:
+            from word_copy_paste_manager import AppendDocumentManager
+        except ImportError as error:
+            messagebox.showerror(
+                "Append Manager unavailable",
+                "The Append Manager requires Windows, Microsoft Word desktop, "
+                "and pywin32. Install pywin32 with "
+                "'py -m pip install pywin32'.\n\n{}".format(error),
+                parent=self,
+            )
+            return
+
+        self._append_window = tk.Toplevel(self)
+        self._append_window.transient(self)
+        AppendDocumentManager(self._append_window)
 
     def refresh_file_list(self):
         self.lst_files.delete(0, tk.END)

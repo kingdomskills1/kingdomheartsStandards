@@ -14,6 +14,7 @@ Run:
 """
 
 import os
+import re
 import time
 import uuid
 import zipfile
@@ -29,6 +30,13 @@ WD_COLLAPSE_END = 0
 WD_COLLAPSE_START = 1
 WD_ALERTS_NONE = 0
 RPC_E_CALL_REJECTED = -2147418111
+
+
+def _image_filename_sort_key(path):
+    return [
+        int(part) if part.isdigit() else part.casefold()
+        for part in re.split(r"(\d+)", os.path.basename(path))
+    ]
 
 
 class WordCopyPasteManager:
@@ -114,19 +122,34 @@ class WordCopyPasteManager:
 
     def _browse_source(self):
         path = filedialog.askopenfilename(
+            parent=self.root,
             title="Select source Word document",
             filetypes=[("Word documents", "*.docx;*.doc;*.docm"), ("All files", "*.*")]
         )
         if path:
             self.source_path.set(path)
+        self._restore_manager_focus()
 
     def _browse_destination(self):
         path = filedialog.askopenfilename(
+            parent=self.root,
             title="Select destination Word document",
             filetypes=[("Word documents", "*.docx;*.doc;*.docm"), ("All files", "*.*")]
         )
         if path:
             self.destination_path.set(path)
+        self._restore_manager_focus()
+
+    def _restore_manager_focus(self):
+        if not self.root.winfo_exists():
+            return
+        self.root.after_idle(self._restore_manager_focus_now)
+
+    def _restore_manager_focus_now(self):
+        if not self.root.winfo_exists():
+            return
+        self.root.lift()
+        self.root.focus_force()
 
     def _get_word(self):
         pythoncom.CoInitialize()
@@ -620,41 +643,7 @@ class WordCopyPasteManager:
             return
 
         try:
-            self._word = self._get_word()
-            source_doc = self._open_doc(self._word, src)
-            destination_doc = self._open_doc(self._word, dst)
-
-            target = self._destination_range(destination_doc)
-            target = self._separate_text_insertion(destination_doc, target)
-            insertion_start = self._word_call(lambda: target.Start)
-            self._word_call(lambda: target.InsertFile(os.path.abspath(src)))
-            self._preserve_inserted_fonts(source_doc, destination_doc, insertion_start)
-            open_xml_documents = (
-                os.path.splitext(src)[1].lower() in (".docx", ".docm")
-                and os.path.splitext(dst)[1].lower() in (".docx", ".docm")
-            )
-            marker = None
-            if open_xml_documents:
-                marker = "WCPNUMFIX" + uuid.uuid4().hex
-                marker_range = self._word_call(
-                    lambda: destination_doc.Range(insertion_start, insertion_start)
-                )
-                self._word_call(lambda: setattr(marker_range, "Text", marker))
-            self._word_call(destination_doc.Save)
-            if marker:
-                self._word_call(lambda: destination_doc.Close(False))
-                try:
-                    self._repair_inserted_list_numbering(src, dst, marker)
-                except Exception as repair_error:
-                    destination_doc = self._open_doc(self._word, dst)
-                    try:
-                        self._remove_temporary_marker(destination_doc, marker)
-                    except Exception as cleanup_error:
-                        raise RuntimeError(
-                            f"{repair_error}; also failed to remove the temporary marker: {cleanup_error}"
-                        ) from repair_error
-                    raise
-                destination_doc = self._open_doc(self._word, dst)
+            open_xml_documents = self._append_document(src, dst)
             self.status.set("Success: entire document inserted with its original fonts and saved.")
             messagebox.showinfo(
                 "Completed",
@@ -670,6 +659,46 @@ class WordCopyPasteManager:
                 )
         except Exception as exc:
             self._show_error(exc)
+        finally:
+            self._restore_manager_focus()
+
+    def _append_document(self, src, dst):
+        self._word = self._get_word()
+        source_doc = self._open_doc(self._word, src)
+        destination_doc = self._open_doc(self._word, dst)
+
+        target = self._destination_range(destination_doc)
+        target = self._separate_text_insertion(destination_doc, target)
+        insertion_start = self._word_call(lambda: target.Start)
+        self._word_call(lambda: target.InsertFile(os.path.abspath(src)))
+        self._preserve_inserted_fonts(source_doc, destination_doc, insertion_start)
+        open_xml_documents = (
+            os.path.splitext(src)[1].lower() in (".docx", ".docm")
+            and os.path.splitext(dst)[1].lower() in (".docx", ".docm")
+        )
+        marker = None
+        if open_xml_documents:
+            marker = "WCPNUMFIX" + uuid.uuid4().hex
+            marker_range = self._word_call(
+                lambda: destination_doc.Range(insertion_start, insertion_start)
+            )
+            self._word_call(lambda: setattr(marker_range, "Text", marker))
+        self._word_call(destination_doc.Save)
+        if marker:
+            self._word_call(lambda: destination_doc.Close(False))
+            try:
+                self._repair_inserted_list_numbering(src, dst, marker)
+            except Exception as repair_error:
+                destination_doc = self._open_doc(self._word, dst)
+                try:
+                    self._remove_temporary_marker(destination_doc, marker)
+                except Exception as cleanup_error:
+                    raise RuntimeError(
+                        f"{repair_error}; also failed to remove the temporary marker: {cleanup_error}"
+                    ) from repair_error
+                raise
+            self._open_doc(self._word, dst)
+        return open_xml_documents
 
     def copy_selection(self):
         dst = self.destination_path.get().strip()
@@ -723,6 +752,8 @@ class WordCopyPasteManager:
             )
         except Exception as exc:
             self._show_error(exc)
+        finally:
+            self._restore_manager_focus()
 
     def _show_error(self, exc):
         self.status.set("Operation failed. See the error message.")
@@ -739,6 +770,332 @@ class WordCopyPasteManager:
             f"Details: {exc}\n\n"
             "Make sure the documents are not protected, Word is responsive, and the destination file is writable."
         )
+
+
+class AppendDocumentManager(WordCopyPasteManager):
+    def __init__(self, root):
+        self.source_folder = tk.StringVar()
+        self.source_files = []
+        super().__init__(root)
+        self.root.title("Append Images")
+        self.root.geometry("1100x760")
+        self.root.minsize(850, 600)
+
+    def _build_ui(self):
+        main = ttk.Frame(self.root, padding=16)
+        main.pack(fill="both", expand=True)
+
+        ttk.Label(main, text="Append Images",
+                  font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        ttk.Label(
+            main,
+            text="Choose a folder, select one or more images, and append them in filename order to the destination document.",
+            wraplength=570,
+        ).pack(anchor="w", pady=(4, 12))
+
+        folder_row = ttk.Frame(main)
+        folder_row.pack(fill="x", pady=(0, 10))
+        ttk.Label(folder_row, text="Source folder:").pack(side="left")
+        ttk.Entry(folder_row, textvariable=self.source_folder).pack(
+            side="left", fill="x", expand=True, padx=6
+        )
+        ttk.Button(folder_row, text="Choose Folder", command=self._browse_source_folder).pack(side="left")
+
+        ttk.Label(
+            main,
+            text="Images (Ctrl/Shift-click to select multiple; Delete removes selected files):",
+        ).pack(anchor="w")
+        image_area = ttk.Panedwindow(main, orient=tk.HORIZONTAL)
+        image_area.pack(fill="both", expand=True, pady=(4, 10))
+
+        self.source_list = tk.Listbox(image_area, selectmode=tk.EXTENDED, exportselection=False)
+        self.source_list.bind("<<ListboxSelect>>", self.preview_selected_image)
+        self.source_list.bind("<ButtonRelease-1>", self.preview_clicked_image)
+        self.source_list.bind("<Delete>", self.delete_selected_images)
+        image_area.add(self.source_list, weight=1)
+
+        preview_frame = ttk.LabelFrame(image_area, text="Preview", padding=6, width=520, height=420)
+        preview_frame.pack_propagate(False)
+        image_area.add(preview_frame, weight=2)
+        self.preview_label = ttk.Label(
+            preview_frame,
+            text="Click an image to preview",
+            anchor="center",
+            justify="center",
+            wraplength=480,
+        )
+        self.preview_label.pack(fill="both", expand=True)
+        self._preview_photo = None
+
+        destination = ttk.LabelFrame(main, text="Destination document", padding=10)
+        destination.pack(fill="x", pady=(0, 10))
+        self._file_row(destination, "Append to:", self.destination_path, self._browse_destination)
+
+        ttk.Button(
+            main,
+            text="Append Selected Images",
+            command=self.append_selected,
+        ).pack(anchor="e", pady=(0, 8))
+        ttk.Separator(main).pack(fill="x", pady=(0, 8))
+        ttk.Label(main, textvariable=self.status, wraplength=570,
+                  foreground="#145a32").pack(anchor="w")
+
+    def _browse_source_folder(self):
+        folder = filedialog.askdirectory(parent=self.root, title="Select folder of images")
+        if not folder:
+            self._restore_manager_focus()
+            return
+
+        self.source_folder.set(folder)
+        extensions = {".bmp", ".emf", ".gif", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".wmf"}
+        try:
+            names = os.listdir(folder)
+        except OSError as exc:
+            messagebox.showerror(
+                "Could not read folder",
+                f"The selected folder could not be read.\n\nDetails: {exc}",
+                parent=self.root,
+            )
+            self._restore_manager_focus()
+            return
+
+        self.source_files = sorted(
+            (
+                os.path.join(folder, name)
+                for name in names
+                if os.path.splitext(name)[1].lower() in extensions
+                and not name.startswith("~$")
+                and os.path.isfile(os.path.join(folder, name))
+            ),
+            key=_image_filename_sort_key,
+        )
+        self.source_list.delete(0, tk.END)
+        for path in self.source_files:
+            self.source_list.insert(tk.END, os.path.basename(path))
+        self._clear_image_preview()
+        self._restore_manager_focus()
+
+    def _clear_image_preview(self):
+        self._preview_photo = None
+        self.preview_label.configure(image="", text="Click an image to preview")
+
+    def preview_selected_image(self, _event=None):
+        selected = self.source_list.curselection()
+        if not selected:
+            self._clear_image_preview()
+            return
+
+        index = int(self.source_list.index(tk.ACTIVE))
+        if index < 0 or index >= len(self.source_files):
+            return
+        self._show_image_preview(self.source_files[index])
+
+    def preview_clicked_image(self, event):
+        index = self.source_list.nearest(event.y)
+        bounds = self.source_list.bbox(index)
+        if bounds is None or not bounds[1] <= event.y < bounds[1] + bounds[3]:
+            return
+        if index < 0 or index >= len(self.source_files):
+            return
+        self._show_image_preview(self.source_files[index])
+
+    def _show_image_preview(self, image_path):
+        try:
+            from PIL import Image, ImageOps, ImageTk
+        except ImportError as error:
+            self._clear_image_preview()
+            self.preview_label.configure(text="Preview requires Pillow")
+            messagebox.showerror(
+                "Image preview unavailable",
+                "Install Pillow with 'pip install Pillow' to preview images.\n\n"
+                f"Details: {error}",
+                parent=self.root,
+            )
+            return
+
+        try:
+            with Image.open(image_path) as image:
+                preview = ImageOps.exif_transpose(image)
+                preview.thumbnail((480, 380), Image.Resampling.LANCZOS)
+                preview = preview.convert("RGBA" if "transparency" in preview.info else "RGB")
+                self._preview_photo = ImageTk.PhotoImage(preview)
+        except (OSError, ValueError, tk.TclError) as error:
+            self._clear_image_preview()
+            self.preview_label.configure(text="Preview unavailable")
+            messagebox.showerror(
+                "Could not preview image",
+                f"The selected image could not be displayed:\n{image_path}\n\nDetails: {error}",
+                parent=self.root,
+            )
+            return
+
+        self.preview_label.configure(image=self._preview_photo, text="")
+
+    def _confirm_delete_images(self, image_paths):
+        names = [os.path.basename(path) for path in image_paths]
+        listed_names = names[:8]
+        if len(names) > len(listed_names):
+            listed_names.append(f"... and {len(names) - len(listed_names)} more")
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Confirm image deletion")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+
+        content = ttk.Frame(dialog, padding=16)
+        content.pack(fill="both", expand=True)
+        ttk.Label(
+            content,
+            text=(
+                f"Delete {len(names)} selected image(s) from the folder?\n"
+                "This permanently deletes the files.\n\n"
+                "Press Enter to confirm or Escape to cancel.\n\n"
+                + "\n".join(listed_names)
+            ),
+            justify="left",
+            wraplength=460,
+        ).pack(anchor="w")
+
+        result = {"confirmed": False}
+
+        def finish(confirmed):
+            result["confirmed"] = confirmed
+            dialog.destroy()
+
+        buttons = ttk.Frame(content)
+        buttons.pack(fill="x", pady=(16, 0))
+        yes_button = ttk.Button(buttons, text="Yes, delete", command=lambda: finish(True))
+        yes_button.pack(side="right", padx=(6, 0))
+        ttk.Button(buttons, text="Cancel", command=lambda: finish(False)).pack(side="right")
+        dialog.bind("<Return>", lambda _event: finish(True))
+        dialog.bind("<Escape>", lambda _event: finish(False))
+        dialog.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+        dialog.wait_visibility()
+        dialog.grab_set()
+        yes_button.focus_set()
+        dialog.wait_window()
+        return result["confirmed"]
+
+    def delete_selected_images(self, _event=None):
+        selected_indices = self.source_list.curselection()
+        image_paths = [self.source_files[index] for index in selected_indices]
+        if not image_paths:
+            return "break"
+        if not self._confirm_delete_images(image_paths):
+            return "break"
+
+        deleted = []
+        failures = []
+        for image_path in image_paths:
+            try:
+                os.remove(image_path)
+            except OSError as error:
+                failures.append((image_path, error))
+            else:
+                deleted.append(image_path)
+
+        if deleted:
+            self.source_files = [
+                path for path in self.source_files
+                if path not in deleted and os.path.isfile(path)
+            ]
+            self.source_list.delete(0, tk.END)
+            for path in self.source_files:
+                self.source_list.insert(tk.END, os.path.basename(path))
+            self._clear_image_preview()
+
+        if failures:
+            self.status.set(
+                f"Deleted {len(deleted)} image(s); could not delete {len(failures)}."
+            )
+            details = "\n".join(
+                f"{path}: {error}" for path, error in failures
+            )
+            messagebox.showerror(
+                "Some images could not be deleted",
+                f"Deleted {len(deleted)} image(s), but these files could not be deleted:\n\n{details}",
+                parent=self.root,
+            )
+        elif deleted:
+            self.status.set(f"Deleted {len(deleted)} image(s) from the folder.")
+            messagebox.showinfo(
+                "Images deleted",
+                f"Deleted {len(deleted)} image(s) from the folder and removed them from the list.",
+                parent=self.root,
+            )
+        return "break"
+
+    def _append_image(self, image_path, destination_path):
+        self._word = self._get_word()
+        destination_doc = self._open_doc(self._word, destination_path)
+
+        target = self._word_call(lambda: destination_doc.Content)
+        self._word_call(lambda: target.Collapse(WD_COLLAPSE_END))
+        target = self._separate_text_insertion(destination_doc, target)
+        inline_shapes = self._word_call(lambda: destination_doc.InlineShapes)
+        self._word_call(
+            lambda: inline_shapes.AddPicture(
+                os.path.abspath(image_path),
+                False,
+                True,
+                target,
+            )
+        )
+        self._word_call(destination_doc.Save)
+
+    def append_selected(self):
+        selected_indices = self.source_list.curselection()
+        images = sorted(
+            (self.source_files[index] for index in selected_indices),
+            key=_image_filename_sort_key,
+        )
+        destination = self.destination_path.get().strip()
+        if not images:
+            messagebox.showerror(
+                "Images required",
+                "Choose one or more images.",
+                parent=self.root,
+            )
+            return
+        if not destination or not os.path.isfile(destination):
+            messagebox.showerror(
+                "Destination required",
+                "Choose an existing destination Word document.",
+                parent=self.root,
+            )
+            return
+
+        missing_images = [image for image in images if not os.path.isfile(image)]
+        if missing_images:
+            messagebox.showerror(
+                "Image unavailable",
+                "These image files no longer exist:\n\n" + "\n".join(missing_images),
+                parent=self.root,
+            )
+            return
+
+        completed = 0
+        try:
+            for image in images:
+                self._append_image(image, destination)
+                completed += 1
+
+            self.status.set(f"Success: appended {completed} image(s) and saved the destination.")
+            messagebox.showinfo(
+                "Completed",
+                f"Appended {completed} image(s) to the end of the destination and saved it.",
+                parent=self.root,
+            )
+        except Exception as exc:
+            self.status.set(f"Append stopped after {completed} image(s).")
+            messagebox.showerror(
+                "Append stopped",
+                "Appending stopped after an error. Any images already appended remain saved.\n\n"
+                f"Failed image: {image}\n\nDetails: {exc}",
+                parent=self.root,
+            )
+        finally:
+            self._restore_manager_focus()
 
 
 def main():
