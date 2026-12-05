@@ -18,7 +18,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, ttk
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import requests
@@ -1244,6 +1244,26 @@ def _download_shared_image(placeholder, url):
 
 def _fetch_response_record(url):
     share_url = validate_share_url(url)
+    parsed_url = urlparse(share_url)
+    if parsed_url.path.startswith("/s/"):
+        share_id = parsed_url.path[len("/s/"):]
+        response = requests.get(
+            "https://chatgpt.com/backend-api/share/post/resolve/"
+            + quote(share_id, safe=""),
+            headers={"User-Agent": USER_AGENT},
+            timeout=30,
+        )
+        response.raise_for_status()
+        records = _assistant_message_records(response.json())
+        if not records:
+            raise ValueError(
+                "No assistant reply was found. Check that the link is a "
+                "public ChatGPT shared conversation."
+            )
+        text, metadata = records[-1]
+        text = _replace_entity_tags(text)
+        return text, metadata
+
     response = requests.get(
         share_url,
         headers={"User-Agent": USER_AGENT},
