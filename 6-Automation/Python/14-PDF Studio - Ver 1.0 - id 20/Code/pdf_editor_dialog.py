@@ -114,11 +114,13 @@ class EditorPageManagerDialog(QDialog):
         layout.addWidget(
             QLabel(
                 "Drag pages to change their order. Select one or more pages "
-                "to delete, or use Move Up and Move Down. Scroll through the "
-                "thumbnail grid; image pages show their source filename."
+                "to delete, or use Move Up and Move Down. Double-click a "
+                "page to move the selected consecutive pages to a new "
+                "number. Select a page to preview its content."
             )
         )
 
+        page_content_layout = QHBoxLayout()
         self.page_list = PageThumbnailList()
         self.page_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.page_list.setFlow(QListWidget.Flow.LeftToRight)
@@ -141,9 +143,26 @@ class EditorPageManagerDialog(QDialog):
             QAbstractItemView.SelectionMode.ExtendedSelection
         )
         self.page_list.currentRowChanged.connect(self.select_editor_page)
-        self.page_list.itemSelectionChanged.connect(self.update_buttons)
+        self.page_list.itemSelectionChanged.connect(self.selection_changed)
+        self.page_list.itemDoubleClicked.connect(self.change_page_number)
         self.page_list.pageOrderDropped.connect(self.apply_drag_order)
-        layout.addWidget(self.page_list, 1)
+        page_content_layout.addWidget(self.page_list, 1)
+
+        preview_layout = QVBoxLayout()
+        self.preview_title = QLabel("Page Preview")
+        self.preview_title.setWordWrap(True)
+        preview_layout.addWidget(self.preview_title)
+
+        self.preview_label = QLabel("Select a page to preview")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setMinimumSize(300, 380)
+        self.preview_label.setStyleSheet(
+            "QLabel { background-color: white; border: 1px solid #9ca3af; }"
+        )
+        self.preview_pixmap = QPixmap()
+        preview_layout.addWidget(self.preview_label, 1)
+        page_content_layout.addLayout(preview_layout)
+        layout.addLayout(page_content_layout, 1)
 
         page_buttons = QHBoxLayout()
         self.move_up_button = QPushButton("Move Up")
@@ -184,6 +203,58 @@ class EditorPageManagerDialog(QDialog):
     def select_editor_page(self, row):
         if 0 <= row < len(self.editor.document):
             self.editor.page_selector.setCurrentIndex(row)
+
+    def change_page_number(self, item):
+        clicked_row = self.page_list.row(item)
+        page_count = len(self.editor.document)
+        if not 0 <= clicked_row < page_count:
+            return
+
+        selected_rows = self.selected_rows()
+        if clicked_row not in selected_rows:
+            selected_rows = [clicked_row]
+        first_row = selected_rows[0]
+        last_row = selected_rows[-1]
+        if len(selected_rows) != last_row - first_row + 1:
+            QMessageBox.warning(
+                self,
+                "Select Consecutive Pages",
+                "Select one consecutive block of pages before moving them.",
+            )
+            return
+
+        page_count_after_removal = page_count - len(selected_rows)
+        max_destination = page_count_after_removal + 1
+        if len(selected_rows) == 1:
+            prompt = f"Move page {first_row + 1} to page number:"
+        else:
+            prompt = (
+                f"Move pages {first_row + 1}-{last_row + 1} to start "
+                "at page number:"
+            )
+        destination_number, accepted = QInputDialog.getInt(
+            self,
+            "Move Pages",
+            prompt,
+            first_row + 1,
+            1,
+            max_destination,
+        )
+        if not accepted or destination_number == first_row + 1:
+            return
+
+        selected_page_ids = set(selected_rows)
+        page_order = [
+            page_id
+            for page_id in range(page_count)
+            if page_id not in selected_page_ids
+        ]
+        destination_row = destination_number - 1
+        page_order[destination_row:destination_row] = selected_rows
+        self.editor.reorder_pages(page_order)
+        self.refresh_page_list(
+            list(range(destination_row, destination_row + len(selected_rows)))
+        )
 
     def refresh_page_list(self, selected_rows=None):
         if selected_rows is None:
@@ -249,6 +320,70 @@ class EditorPageManagerDialog(QDialog):
             self.page_list.setCurrentRow(current_row)
         self.page_list.blockSignals(False)
         self.update_buttons()
+        self.update_page_preview()
+
+    def selection_changed(self):
+        self.update_buttons()
+        self.update_page_preview()
+
+    def update_page_preview(self):
+        row = self.page_list.currentRow()
+        if not 0 <= row < len(self.editor.document):
+            self.preview_pixmap = QPixmap()
+            self.preview_title.setText("Page Preview")
+            self.preview_label.setPixmap(QPixmap())
+            self.preview_label.setText("Select a page to preview")
+            return
+
+        components = self.editor.components_by_page[row]
+        page_image = next(
+            (
+                component
+                for component in components
+                if component.data.get("page_image", False)
+            ),
+            None,
+        )
+        if page_image is not None:
+            self.preview_pixmap = page_image.image
+            image_path = page_image.data["path"]
+            self.preview_title.setText(
+                f"Page {row + 1} - {os.path.basename(image_path)}"
+            )
+        else:
+            page = self.editor.document.load_page(row)
+            pixmap_data = page.get_pixmap(alpha=False)
+            self.preview_pixmap = QPixmap.fromImage(
+                QImage(
+                    pixmap_data.samples,
+                    pixmap_data.width,
+                    pixmap_data.height,
+                    pixmap_data.stride,
+                    QImage.Format.Format_RGB888,
+                ).copy()
+            )
+            self.preview_title.setText(f"Page {row + 1}")
+
+        if self.preview_pixmap.isNull():
+            self.preview_label.setText("Preview unavailable")
+        else:
+            self.preview_label.setText("")
+        self.fit_page_preview()
+
+    def fit_page_preview(self):
+        if not self.preview_pixmap.isNull():
+            self.preview_label.setPixmap(
+                self.preview_pixmap.scaled(
+                    self.preview_label.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "preview_label"):
+            self.fit_page_preview()
 
     def update_buttons(self):
         selected_rows = self.selected_rows()
