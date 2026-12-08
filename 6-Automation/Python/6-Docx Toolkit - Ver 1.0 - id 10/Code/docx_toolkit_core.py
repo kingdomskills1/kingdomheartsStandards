@@ -243,8 +243,11 @@ def format_source_summary(sources):
     lines = [
         "- Source Summary:",
         f"   * Total Sources: {len(unique)}",
-        f"   * AI Sources Number: {category_counts.get('ai sources', 0)}",
     ]
+    ai_count = category_counts.get("ai sources", 0)
+    if ai_count:
+        lines.append(f"   * AI Sources Number: {ai_count}")
+
     for category_key, count in category_counts.items():
         if category_key != "ai sources":
             lines.append(f"   * {category_labels[category_key]} Number: {count}")
