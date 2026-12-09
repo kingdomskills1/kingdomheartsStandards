@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
 CFG = os.path.join(os.path.expanduser("~"), ".resumable_push.json")
 NOWIN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -535,6 +535,7 @@ class App(tk.Tk):
         self.t_start = time.time()
         self.speeds = deque(maxlen=90)
         self.accounts = []
+        self.account_labels = {}
         self.repos = []
         self._build()
         self._load()
@@ -563,6 +564,8 @@ class App(tk.Tk):
         self.repo_selector.grid(row=0, column=1, sticky="we", padx=5)
         self.repo_selector.bind("<<ComboboxSelected>>", self.select_repo)
         ttk.Button(f, text="Browse…", command=self.browse).grid(row=0, column=2)
+        self.b_changes = ttk.Button(f, text="Review changes…", command=self.review_changes)
+        self.b_changes.grid(row=0, column=3, padx=4)
 
         ttk.Label(f, text="Remote").grid(row=1, column=0, sticky="w", pady=3)
         ttk.Entry(f, textvariable=self.remote, width=20).grid(row=1, column=1, sticky="w", padx=5)
@@ -595,10 +598,12 @@ class App(tk.Tk):
         auth = ttk.LabelFrame(f, text="Sign-in")
         auth.grid(row=7, column=0, columnspan=3, sticky="we", pady=6)
         self.b_signin = ttk.Button(auth, text="Sign in with browser", command=self.signin)
+        self.b_rename = ttk.Button(
+            auth, text="Rename selected account", command=self.rename_account, state="disabled")
         self.b_forget = ttk.Button(
             auth, text="Remove selected account", command=self.forget, state="disabled")
         self.b_test = ttk.Button(auth, text="Test push access", command=self.test_access)
-        for b in (self.b_signin, self.b_forget, self.b_test):
+        for b in (self.b_signin, self.b_rename, self.b_forget, self.b_test):
             b.pack(side="left", padx=4, pady=4)
         self.split_mb = tk.IntVar(value=10)
         ttk.Label(auth, text="   Max size per part (MB):").pack(side="left")
@@ -630,13 +635,15 @@ class App(tk.Tk):
         self.logbox.grid(row=13, column=0, columnspan=3, sticky="nsew")
         f.rowconfigure(13, weight=1)
 
-        self.idle_buttons = (self.b_start, self.b_check, self.b_signin, self.b_test, self.b_split)
+        self.idle_buttons = (self.b_start, self.b_check, self.b_signin, self.b_test,
+                             self.b_split, self.b_changes)
 
     def _busy(self, busy, can_pause=False):
         for b in self.idle_buttons:
             b.config(state="disabled" if busy else "normal")
         self.b_pause.config(state="normal" if busy and can_pause else "disabled")
         self.b_stop.config(state="normal" if busy else "disabled")
+        self.b_rename.config(state="disabled" if busy or not self.accounts else "normal")
         self.b_forget.config(state="disabled" if busy or not self.accounts else "normal")
         self.account_selector.config(state="disabled" if busy else "readonly")
         self.repo_selector.config(state="disabled" if busy else "normal")
@@ -666,17 +673,29 @@ class App(tk.Tk):
             self.repo_selector["values"] = self.repos
             self.remote.set(d.get("remote", "origin"))
             self.branch.set(d.get("branch", ""))
-            self.user.set(d.get("user", ""))
+            selected_user = d.get("user", "")
             saved_accounts = d.get("accounts")
             if isinstance(saved_accounts, list):
                 self.accounts = list(dict.fromkeys(
                     account.strip() for account in saved_accounts
                     if isinstance(account, str) and account.strip()))
             else:
-                current_user = self.user.get().strip()
+                current_user = selected_user.strip() if isinstance(selected_user, str) else ""
                 if current_user:
                     self.accounts.append(current_user)
-            self.account_selector["values"] = self.accounts
+            saved_labels = d.get("account_labels", {})
+            if isinstance(saved_labels, dict):
+                self.account_labels = {
+                    account: label.strip()
+                    for account, label in saved_labels.items()
+                    if account in self.accounts and isinstance(label, str) and label.strip()
+                    and label.strip() != account
+                }
+            self.account_selector["values"] = self._account_values()
+            if not isinstance(selected_user, str) or selected_user not in self.accounts:
+                selected_user = self.accounts[0] if self.accounts else ""
+            self.user.set(self._account_label(selected_user) if selected_user else "")
+            self.b_rename.config(state="normal" if self.accounts else "disabled")
             self.b_forget.config(state="normal" if self.accounts else "disabled")
             self.chunk.set(d.get("chunk", 1))
             self.minutes.set(d.get("minutes", 0))
@@ -689,8 +708,9 @@ class App(tk.Tk):
             with open(CFG, "w", encoding="utf-8") as fh:
                 json.dump({"repo": self.repo.get(), "remote": self.remote.get(),
                            "repos": self.repos,
-                           "branch": self.branch.get(), "user": self.user.get(),
+                           "branch": self.branch.get(), "user": self._selected_account(),
                            "accounts": self.accounts,
+                           "account_labels": self.account_labels,
                            "chunk": self.chunk.get(), "minutes": self.minutes.get(),
                            "http11": self.http11.get()}, fh)
         except Exception:
@@ -707,6 +727,19 @@ class App(tk.Tk):
         self.logbox.delete("1.0", "end")
         self.logbox.config(state="disabled")
 
+    def _account_label(self, username):
+        return self.account_labels.get(username, username)
+
+    def _account_values(self):
+        return [self._account_label(username) for username in self.accounts]
+
+    def _selected_account(self):
+        selected_label = self.user.get().strip()
+        for username in self.accounts:
+            if self._account_label(username) == selected_label:
+                return username
+        return ""
+
     def _poll(self):
         try:
             while True:
@@ -716,13 +749,20 @@ class App(tk.Tk):
                 elif kind == "status":
                     self.status.set(rest[0])
                 elif kind == "accounts":
+                    current_account = self._selected_account()
                     self.accounts = rest[0]
+                    self.account_labels = {
+                        account: label for account, label in self.account_labels.items()
+                        if account in self.accounts
+                    }
                     selected = rest[1]
-                    self.account_selector["values"] = self.accounts
-                    if selected:
-                        self.user.set(selected)
-                    elif self.user.get() not in self.accounts:
-                        self.user.set(self.accounts[0] if self.accounts else "")
+                    self.account_selector["values"] = self._account_values()
+                    if selected not in self.accounts:
+                        selected = current_account if current_account in self.accounts else ""
+                    if not selected and self.accounts:
+                        selected = self.accounts[0]
+                    self.user.set(self._account_label(selected) if selected else "")
+                    self.b_rename.config(state="normal" if self.accounts else "disabled")
                     self.b_forget.config(state="normal" if self.accounts else "disabled")
                     self._save()
                 elif kind == "progress":
@@ -753,6 +793,425 @@ class App(tk.Tk):
         self.remote.set(remote)
         self.detect()
         self._save()
+
+    def review_changes(self):
+        if not self._validate():
+            return
+        repo = self.repo.get().strip()
+        self._remember_repo(repo)
+        self._save()
+
+        window = tk.Toplevel(self)
+        window.title("Review repository changes")
+        window.geometry("1050x650")
+        window.transient(self)
+        window.grab_set()
+
+        tabs = ttk.Notebook(window)
+        tabs.pack(fill="both", expand=True)
+        content = ttk.Frame(tabs, padding=8)
+        history_tab = ttk.Frame(tabs, padding=8)
+        tabs.add(content, text="Changes")
+        tabs.add(history_tab, text="History")
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(0, weight=1)
+
+        panes = ttk.Panedwindow(content, orient="horizontal")
+        panes.grid(row=0, column=0, sticky="nsew")
+        file_frame = ttk.Frame(panes)
+        preview_frame = ttk.Frame(panes)
+        panes.add(file_frame, weight=1)
+        panes.add(preview_frame, weight=2)
+        file_frame.rowconfigure(0, weight=1)
+        file_frame.columnconfigure(0, weight=1)
+        preview_frame.rowconfigure(1, weight=1)
+        preview_frame.columnconfigure(0, weight=1)
+
+        tree = ttk.Treeview(
+            file_frame, columns=("status", "path"), show="headings", selectmode="extended")
+        tree.heading("status", text="Status")
+        tree.heading("path", text="Changed file")
+        tree.column("status", width=95, stretch=False)
+        tree.column("path", width=380)
+        tree.grid(row=0, column=0, sticky="nsew")
+        tree_scroll = ttk.Scrollbar(file_frame, orient="vertical", command=tree.yview)
+        tree_scroll.grid(row=0, column=1, sticky="ns")
+        tree.configure(yscrollcommand=tree_scroll.set)
+
+        ttk.Label(preview_frame, text="Diff preview").grid(row=0, column=0, sticky="w")
+        preview = scrolledtext.ScrolledText(preview_frame, wrap="word", state="disabled")
+        preview.grid(row=1, column=0, sticky="nsew")
+        window.change_records = {}
+        window.change_tree = tree
+        window.change_preview = preview
+        tree.bind("<<TreeviewSelect>>", lambda _event: self._preview_change(window))
+
+        controls = ttk.Frame(content)
+        controls.grid(row=1, column=0, sticky="we", pady=(8, 0))
+        ttk.Button(controls, text="Refresh", command=lambda: self._refresh_changes(window)).pack(
+            side="left", padx=3)
+        ttk.Button(controls, text="Select all", command=lambda: tree.selection_set(tree.get_children())).pack(
+            side="left", padx=3)
+        ttk.Button(
+            controls, text="Clear selection", command=lambda: self._clear_change_selection(tree)).pack(
+            side="left", padx=3)
+        ttk.Button(
+            controls, text="Stage & Commit selected…",
+            command=lambda: self._commit_selected_changes(window)).pack(side="right", padx=3)
+
+        history_tab.columnconfigure(0, weight=1)
+        history_tab.rowconfigure(0, weight=1)
+        history_panes = ttk.Panedwindow(history_tab, orient="horizontal")
+        history_panes.grid(row=0, column=0, sticky="nsew")
+        history_list = ttk.Frame(history_panes)
+        history_preview_frame = ttk.Frame(history_panes)
+        history_panes.add(history_list, weight=1)
+        history_panes.add(history_preview_frame, weight=2)
+        history_list.columnconfigure(0, weight=1)
+        history_list.rowconfigure(0, weight=1)
+        history_preview_frame.columnconfigure(0, weight=1)
+        history_preview_frame.rowconfigure(1, weight=1)
+        history_tree = ttk.Treeview(
+            history_list, columns=("date", "commit", "subject"),
+            show="headings", selectmode="browse")
+        history_tree.heading("date", text="Date")
+        history_tree.heading("commit", text="Commit")
+        history_tree.heading("subject", text="Subject")
+        history_tree.column("date", width=90, stretch=False)
+        history_tree.column("commit", width=90, stretch=False)
+        history_tree.column("subject", width=320)
+        history_tree.grid(row=0, column=0, sticky="nsew")
+        history_scroll = ttk.Scrollbar(history_list, orient="vertical", command=history_tree.yview)
+        history_scroll.grid(row=0, column=1, sticky="ns")
+        history_tree.configure(yscrollcommand=history_scroll.set)
+        ttk.Label(history_preview_frame, text="Commit details").grid(
+            row=0, column=0, sticky="w")
+        history_preview = scrolledtext.ScrolledText(
+            history_preview_frame, wrap="word", state="disabled")
+        history_preview.grid(row=1, column=0, sticky="nsew")
+        window.history_tree = history_tree
+        window.history_preview = history_preview
+        window.history_records = {}
+        window.history_offset = 0
+        window.history_loaded = False
+        history_tree.bind(
+            "<<TreeviewSelect>>", lambda _event: self._preview_history_commit(window))
+        history_controls = ttk.Frame(history_tab)
+        history_controls.grid(row=1, column=0, sticky="we", pady=(8, 0))
+        ttk.Button(
+            history_controls, text="Refresh history",
+            command=lambda: self._load_history_page(window, reset=True)).pack(side="left", padx=3)
+        window.load_older_button = ttk.Button(
+            history_controls, text="Load older commits",
+            command=lambda: self._load_history_page(window), state="disabled")
+        window.load_older_button.pack(side="left", padx=3)
+        window.copy_history_message_button = ttk.Button(
+            history_controls, text="Copy commit message",
+            command=lambda: self._copy_history_commit_message(window), state="disabled")
+        window.copy_history_message_button.pack(side="right", padx=3)
+        tabs.bind(
+            "<<NotebookTabChanged>>",
+            lambda _event: self._load_history_when_selected(window, tabs, history_tab))
+        self._refresh_changes(window)
+
+    def _read_changed_files(self, repo):
+        result = subprocess.run(
+            ["git", "-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            capture_output=True, creationflags=NOWIN, env=ENV)
+        if result.returncode:
+            detail = result.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(detail or "Could not read the repository's changed files.")
+
+        entries = result.stdout.split(b"\0")
+        records = []
+        index = 0
+        while index < len(entries) - 1:
+            entry = entries[index]
+            index += 1
+            if len(entry) < 4:
+                continue
+            status = entry[:2].decode("ascii", "replace")
+            path = os.fsdecode(entry[3:])
+            paths = [path]
+            if "R" in status or "C" in status:
+                if index >= len(entries) - 1:
+                    raise RuntimeError("Git returned an incomplete rename entry.")
+                paths.append(os.fsdecode(entries[index]))
+                index += 1
+                display_path = f"{paths[1]} -> {paths[0]}"
+            else:
+                display_path = path
+            records.append({"status": status, "paths": paths, "display_path": display_path})
+        return records
+
+    @staticmethod
+    def _change_status_text(status):
+        if status == "??":
+            return "Untracked"
+        if "U" in status:
+            return "Conflict"
+        if "R" in status:
+            return "Renamed"
+        if "C" in status:
+            return "Copied"
+        if "A" in status:
+            return "Added"
+        if "D" in status:
+            return "Deleted"
+        if "M" in status:
+            return "Modified"
+        return status
+
+    def _refresh_changes(self, window):
+        try:
+            records = self._read_changed_files(self.repo.get().strip())
+        except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+            messagebox.showerror("Error", f"Could not read changed files: {e}", parent=window)
+            return
+        tree = window.change_tree
+        tree.delete(*tree.get_children())
+        window.change_records = {}
+        for index, record in enumerate(records):
+            item_id = str(index)
+            window.change_records[item_id] = record
+            tree.insert("", "end", iid=item_id, values=(
+                self._change_status_text(record["status"]), record["display_path"]))
+        self._set_preview(window, "No changed files." if not records else "")
+
+    def _load_history_when_selected(self, window, tabs, history_tab):
+        if tabs.select() == str(history_tab) and not window.history_loaded:
+            self._load_history_page(window, reset=True)
+
+    def _load_history_page(self, window, reset=False):
+        offset = 0 if reset else window.history_offset
+        try:
+            records = self._read_commit_history(self.repo.get().strip(), offset, 100)
+        except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+            messagebox.showerror("Error", f"Could not read commit history: {e}", parent=window)
+            return
+        if reset:
+            window.history_tree.delete(*window.history_tree.get_children())
+            window.history_records = {}
+            window.history_offset = 0
+        for record in records:
+            commit_hash = record["hash"]
+            window.history_records[commit_hash] = record
+            window.history_tree.insert("", "end", iid=commit_hash, values=(
+                record["date"], record["short_hash"], record["subject"]))
+        window.history_offset += len(records)
+        window.history_loaded = True
+        window.load_older_button.config(state="normal" if len(records) == 100 else "disabled")
+        if reset:
+            self._set_history_preview(
+                window,
+                "Select a commit to inspect its changes." if records
+                else "This repository has no commits.")
+
+    def _read_commit_history(self, repo, offset, limit):
+        result = subprocess.run(
+            ["git", "-C", repo, "log", f"--skip={offset}", f"--max-count={limit}",
+             "--date=short", "--format=%H%x00%h%x00%ad%x00%s"],
+            capture_output=True, creationflags=NOWIN, env=ENV)
+        if result.returncode:
+            detail = result.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(detail or "Git could not read commit history.")
+        records = []
+        for line in result.stdout.splitlines():
+            fields = line.split(b"\0", 3)
+            if len(fields) != 4:
+                raise RuntimeError("Git returned an invalid commit history entry.")
+            records.append({
+                "hash": fields[0].decode("ascii"),
+                "short_hash": fields[1].decode("ascii"),
+                "date": fields[2].decode("ascii"),
+                "subject": fields[3].decode("utf-8", "replace"),
+            })
+        return records
+
+    def _preview_history_commit(self, window):
+        selection = window.history_tree.selection()
+        if not selection:
+            window.copy_history_message_button.config(state="disabled")
+            return
+        window.copy_history_message_button.config(state="normal")
+        commit_hash = selection[0]
+        repo = self.repo.get().strip()
+        rc, output, error = git(
+            repo, "show", "--format=fuller", "--stat", "--patch",
+            "--no-ext-diff", "--no-color", "--unified=3", commit_hash)
+        if rc:
+            self._set_history_preview(
+                window, error or output or "Could not read this commit.")
+            return
+        if len(output) > 250000:
+            output = output[:250000] + "\n[Commit diff preview truncated]"
+        self._set_history_preview(window, output)
+
+    def _copy_history_commit_message(self, window):
+        selection = window.history_tree.selection()
+        if not selection:
+            return
+        commit_hash = selection[0]
+        try:
+            result = subprocess.run(
+                ["git", "-C", self.repo.get().strip(), "show", "-s", "--format=%B", commit_hash],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=NOWIN, env=ENV)
+            if result.returncode:
+                detail = result.stderr.strip()
+                raise RuntimeError(detail or "Git could not read this commit message.")
+            message = result.stdout.rstrip("\r\n")
+            window.clipboard_clear()
+            window.clipboard_append(message)
+            window.update()
+        except (OSError, subprocess.SubprocessError, RuntimeError, tk.TclError) as e:
+            messagebox.showerror(
+                "Error", f"Could not copy commit message: {e}", parent=window)
+            return
+        messagebox.showinfo(
+            "Copied", "Commit message copied to the clipboard.", parent=window)
+
+    @staticmethod
+    def _set_history_preview(window, text):
+        preview = window.history_preview
+        preview.config(state="normal")
+        preview.delete("1.0", "end")
+        preview.insert("1.0", text)
+        preview.config(state="disabled")
+
+    @staticmethod
+    def _clear_change_selection(tree):
+        selected = tree.selection()
+        if selected:
+            tree.selection_remove(*selected)
+
+    def _set_preview(self, window, text):
+        preview = window.change_preview
+        preview.config(state="normal")
+        preview.delete("1.0", "end")
+        preview.insert("1.0", text)
+        preview.config(state="disabled")
+
+    @staticmethod
+    def _literal_pathspec(path):
+        return f":(literal){path}"
+
+    def _preview_change(self, window):
+        selected = window.change_tree.selection()
+        if not selected:
+            return
+        record = window.change_records[selected[0]]
+        repo = self.repo.get().strip()
+        preview_parts = []
+        for path in record["paths"]:
+            if record["status"] == "??":
+                full_path = os.path.join(repo, path)
+                try:
+                    with open(full_path, "rb") as changed_file:
+                        content = changed_file.read(200001)
+                    if b"\0" in content:
+                        preview_parts.append(f"{path}\n[Binary file; preview unavailable]")
+                    else:
+                        text = content[:200000].decode("utf-8", "replace")
+                        if len(content) > 200000:
+                            text += "\n[Preview truncated]"
+                        preview_parts.append(f"+++ {path} (untracked) +++\n{text}")
+                except OSError as e:
+                    preview_parts.append(f"{path}\n[Could not read file: {e}]")
+                continue
+            for args in (("diff", "--cached"), ("diff",)):
+                _, output, error = git(
+                    repo, *args, "--no-ext-diff", "--unified=3", "--",
+                    self._literal_pathspec(path))
+                if output:
+                    preview_parts.append(output)
+                elif error:
+                    preview_parts.append(error)
+        self._set_preview(window, "\n".join(preview_parts) or "No text diff available for this file.")
+
+    def _commit_selected_changes(self, window):
+        selected = window.change_tree.selection()
+        if not selected:
+            messagebox.showwarning("No files selected", "Select one or more changed files first.", parent=window)
+            return
+        message = self._ask_commit_message(window)
+        if message is None:
+            return
+        message = message.strip()
+        if not message:
+            messagebox.showerror("Error", "The commit message cannot be empty.", parent=window)
+            return
+        paths = []
+        untracked_paths = []
+        for item_id in selected:
+            record = window.change_records[item_id]
+            paths.extend(record["paths"])
+            if record["status"] == "??":
+                untracked_paths.extend(record["paths"])
+        paths = list(dict.fromkeys(paths))
+        untracked_paths = list(dict.fromkeys(untracked_paths))
+        repo = self.repo.get().strip()
+        if not self._validate():
+            return
+        self._remember_repo(repo)
+        window.destroy()
+        self._launch(
+            lambda: self._commit_files(repo, paths, untracked_paths, message), validate=False)
+
+    def _ask_commit_message(self, parent):
+        dialog = tk.Toplevel(parent)
+        dialog.title("Commit message")
+        dialog.geometry("720x400")
+        dialog.minsize(520, 300)
+        dialog.transient(parent)
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(1, weight=1)
+
+        ttk.Label(
+            dialog, text="Enter a commit message. Use Ctrl+Enter to submit."
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(12, 6))
+        message_text = scrolledtext.ScrolledText(dialog, wrap="word", height=12)
+        message_text.grid(row=1, column=0, sticky="nsew", padx=12, pady=6)
+        buttons = ttk.Frame(dialog)
+        buttons.grid(row=2, column=0, sticky="e", padx=12, pady=(6, 12))
+
+        result = {"message": None}
+
+        def submit():
+            result["message"] = message_text.get("1.0", "end-1c")
+            dialog.destroy()
+
+        def cancel():
+            dialog.destroy()
+
+        def submit_shortcut(_event):
+            submit()
+            return "break"
+
+        ttk.Button(buttons, text="Cancel", command=cancel).pack(side="right", padx=(6, 0))
+        ttk.Button(buttons, text="Use message", command=submit).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.bind("<Escape>", lambda _event: cancel())
+        message_text.bind("<Control-Return>", submit_shortcut)
+        dialog.grab_set()
+        message_text.focus_set()
+        dialog.wait_window()
+        if parent.winfo_exists():
+            parent.grab_set()
+        return result["message"]
+
+    def _commit_files(self, repo, paths, untracked_paths, message):
+        if untracked_paths:
+            pathspecs = [self._literal_pathspec(path) for path in untracked_paths]
+            rc, output, error = git(repo, "add", "--", *pathspecs)
+            if rc:
+                raise RuntimeError(error or output or "Could not stage the selected new files.")
+        pathspecs = [self._literal_pathspec(path) for path in paths]
+        rc, output, error = git(repo, "commit", "--only", "-m", message, "--", *pathspecs)
+        if rc:
+            raise RuntimeError(error or output or "Could not commit the selected files.")
+        self.q.put(("log", f"Created commit: {message}"))
+        self.q.put(("status", "Commit created. Press Start / Resume to push it."))
 
     def _remember_repo(self, path):
         path = path.strip()
@@ -826,22 +1285,56 @@ class App(tk.Tk):
         self._launch(self._test)
 
     def forget(self):
-        username = self.user.get().strip()
+        username = self._selected_account()
         if username not in self.accounts:
             messagebox.showerror("Error", "Select a saved account from the dropdown first.")
             return
+        display_name = self._account_label(username)
         try:
             self._forget_account(username)
         except (OSError, subprocess.SubprocessError, RuntimeError) as e:
             messagebox.showerror("Error", f"Could not remove the saved login: {e}")
             return
         self.accounts = [account for account in self.accounts if account != username]
-        self.account_selector["values"] = self.accounts
-        self.user.set(self.accounts[0] if self.accounts else "")
+        self.account_labels.pop(username, None)
+        self.account_selector["values"] = self._account_values()
+        self.user.set(self._account_label(self.accounts[0]) if self.accounts else "")
+        self.b_rename.config(state="normal" if self.accounts else "disabled")
         self.b_forget.config(state="normal" if self.accounts else "disabled")
         self._save()
-        self.log(f"Saved GitHub login for '{username}' removed. Other accounts were kept.")
+        self.log(f"Saved GitHub login '{display_name}' ({username}) removed. Other accounts were kept.")
         self.status.set("Selected login removed.")
+
+    def rename_account(self):
+        username = self._selected_account()
+        if username not in self.accounts:
+            messagebox.showerror("Error", "Select a saved account from the dropdown first.")
+            return
+        display_name = simpledialog.askstring(
+            "Rename account", f"Display name for GitHub account '{username}':",
+            initialvalue=self._account_label(username), parent=self)
+        if display_name is None:
+            return
+        display_name = display_name.strip()
+        if not display_name:
+            messagebox.showerror("Error", "The display name cannot be empty.")
+            return
+        if any(
+            account != username
+            and self._account_label(account).casefold() == display_name.casefold()
+            for account in self.accounts
+        ):
+            messagebox.showerror("Error", "That display name is already in use.")
+            return
+        if display_name == username:
+            self.account_labels.pop(username, None)
+        else:
+            self.account_labels[username] = display_name
+        self.account_selector["values"] = self._account_values()
+        self.user.set(self._account_label(username))
+        self._save()
+        self.log(f"Account '{username}' is now displayed as '{display_name}'. Credentials are unchanged.")
+        self.status.set("Account display name updated.")
 
     def pause(self):
         self.pause_flag = True
@@ -860,7 +1353,7 @@ class App(tk.Tk):
             base += ["-c", f"http.proxy=http://127.0.0.1:{self.meter.port}"]
         if self.http11.get():
             base += ["-c", "http.version=HTTP/1.1"]
-        u = self.user.get().strip() if username is None else username.strip()
+        u = self._selected_account() if username is None else username.strip()
         if u:
             base += ["-c", f"credential.https://github.com.username={u}"]
         # make sure a credential helper (Git Credential Manager) is used
