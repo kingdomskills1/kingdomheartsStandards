@@ -32,7 +32,7 @@ WD_ALERTS_NONE = 0
 RPC_E_CALL_REJECTED = -2147418111
 
 
-def _image_filename_sort_key(path):
+def _filename_sort_key(path):
     return [
         int(part) if part.isdigit() else part.casefold()
         for part in re.split(r"(\d+)", os.path.basename(path))
@@ -47,6 +47,8 @@ class WordCopyPasteManager:
         self.root.minsize(630, 490)
 
         self.source_path = tk.StringVar()
+        self.source_paths = []
+        self._source_documents_to_close = []
         self.destination_path = tk.StringVar()
         self.insert_position = tk.StringVar(value="end")
         self.status = tk.StringVar(value="Ready. Open the source and destination documents in Microsoft Word.")
@@ -68,7 +70,7 @@ class WordCopyPasteManager:
         files = ttk.LabelFrame(main, text="Document paths (used for whole-document copying)", padding=10)
         files.pack(fill="x", pady=(0, 12))
 
-        self._file_row(files, "Source document:", self.source_path, self._browse_source)
+        self._source_file_row(files)
         self._file_row(files, "Destination:", self.destination_path, self._browse_destination)
 
         placement = ttk.LabelFrame(main, text="Where to insert copied content", padding=10)
@@ -82,9 +84,12 @@ class WordCopyPasteManager:
         whole.pack(fill="x", pady=(0, 12))
         ttk.Label(
             whole,
-            text="Inserts the complete source file, including its paragraphs, headings, lists, tables and pictures."
+            text="Select one or more Word documents, or choose a folder. Documents are inserted in filename order, "
+                 "including their paragraphs, headings, lists, tables and pictures."
         ).pack(anchor="w")
-        ttk.Button(whole, text="Copy Entire Document", command=self.copy_entire_document).pack(anchor="w", pady=(8, 0))
+        ttk.Button(whole, text="Copy Entire Document(s)", command=self.copy_entire_document).pack(
+            anchor="w", pady=(8, 0)
+        )
 
         selected = ttk.LabelFrame(main, text="2. Copy selected content", padding=10)
         selected.pack(fill="x", pady=(0, 12))
@@ -102,6 +107,8 @@ class WordCopyPasteManager:
             "• For selected content, select it in the source document in Word before clicking the button.\n"
             "• The destination document is saved after a successful transfer.\n"
             "• Whole-document copies preserve numbered-list restart points in .docx and .docm files.\n"
+            "• Multiple source documents are inserted in filename order; folder selection includes Word files "
+            "directly inside that folder.\n"
             "• The program does not overwrite the source document."
         )
         ttk.Label(main, text=notes, justify="left", foreground="#444",
@@ -120,14 +127,69 @@ class WordCopyPasteManager:
         ttk.Entry(row, textvariable=variable).pack(side="left", fill="x", expand=True, padx=6)
         ttk.Button(row, text="Browse…", command=command).pack(side="left")
 
+    def _source_file_row(self, parent):
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="Source document(s):", width=18).pack(side="left")
+        ttk.Entry(row, textvariable=self.source_path).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(row, text="Choose Files…", command=self._browse_source).pack(side="left")
+        ttk.Button(row, text="Choose Folder…", command=self._browse_source_folder).pack(
+            side="left", padx=(4, 0)
+        )
+
     def _browse_source(self):
-        path = filedialog.askopenfilename(
+        paths = filedialog.askopenfilenames(
             parent=self.root,
-            title="Select source Word document",
+            title="Select source Word document(s)",
             filetypes=[("Word documents", "*.docx;*.doc;*.docm"), ("All files", "*.*")]
         )
-        if path:
-            self.source_path.set(path)
+        if paths:
+            extensions = {".doc", ".docm", ".docx"}
+            unsupported = [path for path in paths if os.path.splitext(path)[1].lower() not in extensions]
+            if unsupported:
+                messagebox.showerror(
+                    "Unsupported source file",
+                    "Choose only .doc, .docx, or .docm files.",
+                    parent=self.root,
+                )
+            else:
+                self.source_paths = sorted(paths, key=_filename_sort_key)
+            self.source_path.set("; ".join(self.source_paths))
+        self._restore_manager_focus()
+
+    def _browse_source_folder(self):
+        folder = filedialog.askdirectory(parent=self.root, title="Select folder of Word documents")
+        if folder:
+            extensions = {".doc", ".docm", ".docx"}
+            try:
+                self.source_paths = sorted(
+                    (
+                        os.path.join(folder, name)
+                        for name in os.listdir(folder)
+                        if os.path.splitext(name)[1].lower() in extensions
+                        and not name.startswith("~$")
+                        and os.path.isfile(os.path.join(folder, name))
+                    ),
+                    key=_filename_sort_key,
+                )
+            except OSError as exc:
+                self.source_paths = []
+                self.source_path.set("")
+                messagebox.showerror(
+                    "Could not read folder",
+                    f"The selected folder could not be read.\n\nDetails: {exc}",
+                    parent=self.root,
+                )
+            else:
+                if not self.source_paths:
+                    self.source_path.set("")
+                    messagebox.showwarning(
+                        "No Word documents",
+                        "The selected folder does not contain any .doc, .docx, or .docm files.",
+                        parent=self.root,
+                    )
+                else:
+                    self.source_path.set(f"{folder} ({len(self.source_paths)} Word document(s))")
         self._restore_manager_focus()
 
     def _browse_destination(self):
@@ -173,7 +235,7 @@ class WordCopyPasteManager:
                 pythoncom.PumpWaitingMessages()
                 time.sleep(min(0.2 * (attempt + 1), 1.0))
 
-    def _open_doc(self, word, path):
+    def _open_doc(self, word, path, opened_documents=None):
         full = os.path.abspath(path)
         document_count = self._word_call(lambda: word.Documents.Count)
         for index in range(1, document_count + 1):
@@ -186,7 +248,25 @@ class WordCopyPasteManager:
                     raise
             except (AttributeError, OSError):
                 pass
-        return self._word_call(lambda: word.Documents.Open(full))
+        document = self._word_call(lambda: word.Documents.Open(full))
+        if opened_documents is not None:
+            opened_documents.append(document)
+        return document
+
+    def _close_opened_source_documents(self):
+        documents = self._source_documents_to_close
+        self._source_documents_to_close = []
+        failures = []
+        for index, document in enumerate(documents, start=1):
+            try:
+                self._word_call(lambda: document.Close(False))
+            except Exception as exc:
+                failures.append(f"source document {index}: {exc}")
+        if failures:
+            raise RuntimeError(
+                "Could not close all source documents opened by the manager:\n"
+                + "\n".join(failures)
+            )
 
     def _destination_range(self, doc):
         if (self.insert_position.get() == "cursor"
@@ -630,41 +710,79 @@ class WordCopyPasteManager:
             self._word_call(document.Save)
 
     def copy_entire_document(self):
-        src = self.source_path.get().strip()
+        sources = list(self.source_paths)
+        if not sources and self.source_path.get().strip():
+            sources = [self.source_path.get().strip()]
         dst = self.destination_path.get().strip()
-        if not src or not os.path.isfile(src):
-            messagebox.showerror("Source required", "Choose an existing source Word document.")
+        if not sources or any(not os.path.isfile(path) for path in sources):
+            messagebox.showerror("Source required", "Choose one or more existing source Word documents.")
+            return
+        extensions = {".doc", ".docm", ".docx"}
+        if any(os.path.splitext(path)[1].lower() not in extensions for path in sources):
+            messagebox.showerror("Unsupported source file", "Choose only .doc, .docx, or .docm files.")
             return
         if not dst or not os.path.isfile(dst):
             messagebox.showerror("Destination required", "Choose an existing destination Word document.")
             return
-        if os.path.abspath(src).lower() == os.path.abspath(dst).lower():
-            messagebox.showerror("Same document", "Source and destination must be different documents.")
+        destination_key = os.path.normcase(os.path.abspath(dst))
+        if any(os.path.normcase(os.path.abspath(path)) == destination_key for path in sources):
+            messagebox.showerror(
+                "Same document",
+                "The destination document cannot also be included among the source documents."
+            )
             return
 
         try:
-            open_xml_documents = self._append_document(src, dst)
-            self.status.set("Success: entire document inserted with its original fonts and saved.")
+            legacy_documents = []
+            for index, src in enumerate(sources, start=1):
+                self.status.set(f"Appending document {index} of {len(sources)}: {os.path.basename(src)}")
+                try:
+                    open_xml_documents = self._append_document(src, dst)
+                except Exception as exc:
+                    progress = (
+                        f" after {index - 1} document(s) were already appended and saved"
+                        if index > 1 else ""
+                    )
+                    raise RuntimeError(
+                        f"Could not append {os.path.basename(src)}{progress}. Details: {exc}"
+                    ) from exc
+                if not open_xml_documents:
+                    legacy_documents.append(os.path.basename(src))
+
+            self._close_opened_source_documents()
+            self.status.set(
+                f"Success: {len(sources)} document(s) inserted in filename order with original fonts and saved."
+            )
             messagebox.showinfo(
                 "Completed",
-                "The entire source document was inserted with its original fonts and formatting.\n\n"
+                f"{len(sources)} source document(s) were inserted in filename order with their original "
+                "fonts and formatting.\n\n"
                 "Numbered lists restart like the source document. Review page breaks and section layout, "
                 "especially if the documents use different page setups."
             )
-            if not open_xml_documents:
+            if legacy_documents:
                 messagebox.showwarning(
                     "Numbering may differ",
-                    "This copy used a legacy Word document. Automatic list-numbering repair is available "
+                    f"These source documents used a legacy Word format: {', '.join(legacy_documents)}.\n\n"
+                    "Automatic list-numbering repair is available "
                     "for .docx and .docm files; save both documents in one of those formats for reliable numbering."
                 )
         except Exception as exc:
             self._show_error(exc)
         finally:
+            try:
+                self._close_opened_source_documents()
+            except Exception as exc:
+                self._show_error(exc)
             self._restore_manager_focus()
 
     def _append_document(self, src, dst):
         self._word = self._get_word()
-        source_doc = self._open_doc(self._word, src)
+        source_doc = self._open_doc(
+            self._word,
+            src,
+            opened_documents=self._source_documents_to_close,
+        )
         destination_doc = self._open_doc(self._word, dst)
 
         target = self._destination_range(destination_doc)
@@ -867,7 +985,7 @@ class AppendDocumentManager(WordCopyPasteManager):
                 and not name.startswith("~$")
                 and os.path.isfile(os.path.join(folder, name))
             ),
-            key=_image_filename_sort_key,
+            key=_filename_sort_key,
         )
         self.source_list.delete(0, tk.END)
         for path in self.source_files:
@@ -1047,7 +1165,7 @@ class AppendDocumentManager(WordCopyPasteManager):
         selected_indices = self.source_list.curselection()
         images = sorted(
             (self.source_files[index] for index in selected_indices),
-            key=_image_filename_sort_key,
+            key=_filename_sort_key,
         )
         destination = self.destination_path.get().strip()
         if not images:

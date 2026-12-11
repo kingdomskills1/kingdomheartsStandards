@@ -4,8 +4,9 @@ A Windows desktop utility for extracting and numbering headings from DOCX docume
 
 The main window also includes a **Copy/Paste Manager** button for transferring
 complete Word documents or selected Word content while preserving formatting.
-This feature requires Windows, Microsoft Word desktop, and `pywin32`. Install
-the dependency with `py -m pip install pywin32`.
+You can select multiple Word files or a folder; documents are inserted in
+filename order. This feature requires Windows, Microsoft Word desktop, and
+`pywin32`. Install the dependency with `py -m pip install pywin32`.
 
 The **Append** button opens a window where you can choose a folder, select one
 or more image files, and insert them in filename order at the end of a

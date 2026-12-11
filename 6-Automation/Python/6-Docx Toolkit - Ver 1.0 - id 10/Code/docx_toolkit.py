@@ -644,7 +644,10 @@ class HeadingGUI(tk.Tk):
         self.lbl_selected_heading.config(
             text=f"Selected: Heading {level} - {entry['text']}"
         )
+        scroll_position = self.txt_preview.yview()
         self.refresh_heading_preview()
+        self.txt_preview.yview_moveto(scroll_position[0])
+        return "break"
 
     def change_selected_heading_level(self, amount: int):
         if self.selected_heading_index is None:
@@ -689,7 +692,9 @@ class HeadingGUI(tk.Tk):
         self.lbl_selected_heading.config(
             text=f"Selected: Heading {new_level} - {entry['text']}"
         )
+        scroll_position = self.txt_preview.yview()
         self.refresh_heading_preview()
+        self.txt_preview.yview_moveto(scroll_position[0])
 
     def promote_selected_heading(self):
         self.change_selected_heading_level(-1)
