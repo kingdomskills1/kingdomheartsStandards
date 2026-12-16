@@ -48,8 +48,14 @@ class HeadingGUI(tk.Tk):
         self.copy_status = tk.StringVar(value="")
 
         self.create_widgets()
-        self.bind_all("<Control-Up>", self._move_selected_file_up)
-        self.bind_all("<Control-Down>", self._move_selected_file_down)
+        self.bind_all(
+            "<Control-Up>",
+            lambda event: self.navigate_file_selection(-1, event),
+        )
+        self.bind_all(
+            "<Control-Down>",
+            lambda event: self.navigate_file_selection(1, event),
+        )
         self.after(50, self._poll_background_results)
 
     def _run_in_background(self, operation, on_complete):
@@ -130,7 +136,7 @@ class HeadingGUI(tk.Tk):
 
         ttk.Label(
             files_frame,
-            text=".docx files (Ctrl+Up/Down moves the selected file)",
+            text=".docx files (Ctrl+Up/Down selects the previous/next file)",
         ).pack(anchor="w")
 
         self.lst_files = tk.Listbox(files_frame, exportselection=False)
@@ -406,33 +412,25 @@ class HeadingGUI(tk.Tk):
                 self.files.append(p)
                 self.lst_files.insert(tk.END, p.name)
 
-    def _move_selected_file_up(self, event):
-        return self._move_selected_file(-1, event)
-
-    def _move_selected_file_down(self, event):
-        return self._move_selected_file(1, event)
-
-    def _move_selected_file(self, offset, event):
-        if event.widget.winfo_toplevel() is not self:
+    def navigate_file_selection(self, direction: int, event=None):
+        if event is not None and event.widget.winfo_toplevel() is not self:
             return
-
-        selection = self.lst_files.curselection()
-        if not selection:
-            return
-
-        index = selection[0]
-        target_index = index + offset
-        if target_index < 0 or target_index >= len(self.files):
+        if not self.files:
             return "break"
 
-        path = self.files.pop(index)
-        self.files.insert(target_index, path)
-        self.lst_files.delete(index)
-        self.lst_files.insert(target_index, path.name)
+        selection = self.lst_files.curselection()
+        if selection:
+            index = selection[0] + direction
+        else:
+            index = 0 if direction > 0 else len(self.files) - 1
+        if index < 0 or index >= len(self.files):
+            return "break"
+
         self.lst_files.selection_clear(0, tk.END)
-        self.lst_files.selection_set(target_index)
-        self.lst_files.activate(target_index)
-        self.lst_files.see(target_index)
+        self.lst_files.selection_set(index)
+        self.lst_files.activate(index)
+        self.lst_files.see(index)
+        self.on_file_select()
         return "break"
 
     def on_file_select(self, event=None):
