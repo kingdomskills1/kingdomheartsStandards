@@ -143,7 +143,10 @@ class FindTabGUI:
         self.replace_text.grid(row=14, column=0, columnspan=5, sticky="nsew", padx=10)
         replace_buttons = tk.Frame(parent)
         replace_buttons.grid(row=15, column=0, columnspan=5, sticky="w", padx=10)
-        tk.Button(replace_buttons, text="Apply Replace", command=self.replace_callback).pack(side="left")
+        self.button_replace = tk.Button(
+            replace_buttons, text="Apply Replace", command=self.replace_callback
+        )
+        self.button_replace.pack(side="left")
         tk.Label(replace_buttons, textvariable=self.replace_progress_var).pack(side="left", padx=5)
         tk.Button(replace_buttons, text="Paste", command=self.paste_callback).pack(side="left", padx=5)
         tk.Label(replace_buttons, textvariable=self.paste_progress_var).pack(side="left", padx=5)

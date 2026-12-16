@@ -4,8 +4,10 @@ from utils.file_search import search_path_insert, search_path, display_results, 
 from utils.insert_utils import insert_all_files
 from utils.remove_utils import remove_blank_line_at_matches
 from utils.paste_word_text import paste_word_selection_into_text
-from utils.file_replace import run_replace_process
+from utils.file_replace import get_text_widget_char_formats, run_replace_process
 import tkinter.messagebox as messagebox
+import queue
+import threading
 from docx.text.paragraph import Paragraph
 from docx import Document
 import os
@@ -162,25 +164,88 @@ class FindTab:
             messagebox.showwarning("Empty Find Field", "The Find field is empty.")
             return
 
-        def update_replace_progress(percent, message):
-            self.gui.replace_progress_var.set(f"{message}: {percent}%")
-            self.gui.replace_text.update_idletasks()
+        gui = self.gui
+        if str(gui.button_replace["state"]) == "disabled":
+            return
 
-        run_replace_process(
-            gui=self.gui,
-            path=self.gui.entry_path.get(),
-            is_file=(self.gui.selected_type.get() == "file"),
-            find_text=find_text,
-            tk_replace_widget=self.gui.replace_text,
-            case_sensitive=self.gui.case_sensitive_var.get(),
-            regex=self.gui.enable_regex_var.get(),
-            include_subfolders=self.gui.subfolders_var.get(),
-            txt=self.gui.txt_var.get(),
-            doc=self.gui.doc_var.get(),
-            pdf=self.gui.pdf_var.get(),
-            content_type=self.gui.content_type_var.get(),
-            progress_callback=update_replace_progress
+        # Read all Tk state on the UI thread before starting background file work.
+        path = gui.entry_path.get()
+        is_file = gui.selected_type.get() == "file"
+        txt = gui.txt_var.get()
+        doc = gui.doc_var.get()
+        pdf = gui.pdf_var.get()
+        needs_docx_formatting = (
+            (is_file and path.lower().endswith(".docx"))
+            or (not is_file and (doc or not (txt or doc or pdf)))
         )
+        options = {
+            "path": path,
+            "is_file": is_file,
+            "find_text": find_text,
+            "replace_text": gui.replace_text.get("1.0", "end-1c"),
+            "replacement_char_formats": (
+                get_text_widget_char_formats(gui.replace_text)
+                if needs_docx_formatting else []
+            ),
+            "case_sensitive": gui.case_sensitive_var.get(),
+            "regex": gui.enable_regex_var.get(),
+            "include_subfolders": gui.subfolders_var.get(),
+            "txt": txt,
+            "doc": doc,
+            "pdf": pdf,
+            "content_type": gui.content_type_var.get(),
+            "apply_heading_format": gui.apply_heading_format_var.get(),
+        }
+        events = queue.Queue()
+
+        gui.button_replace.config(state="disabled")
+        gui.replace_progress_var.set("Starting replacement...")
+        gui.text_results.config(state="normal")
+        gui.text_results.delete("1.0", "end")
+        gui.text_results.insert("end", "Replacement is running...\n")
+        gui.text_results.config(state="disabled")
+
+        def run_in_background():
+            try:
+                result = run_replace_process(
+                    **options,
+                    progress_callback=lambda percent, message: events.put(
+                        ("progress", f"{message}: {percent}%")
+                    )
+                )
+            except Exception as error:
+                events.put(("error", str(error)))
+            else:
+                events.put(("complete", result))
+
+        threading.Thread(target=run_in_background).start()
+
+        def check_events():
+            try:
+                while True:
+                    event, value = events.get_nowait()
+                    if event == "progress":
+                        gui.replace_progress_var.set(value)
+                    else:
+                        gui.button_replace.config(state="normal")
+                        gui.text_results.config(state="normal")
+                        gui.text_results.delete("1.0", "end")
+                        if event == "error":
+                            gui.text_results.insert("end", f"Replacement failed: {value}\n")
+                            gui.replace_progress_var.set("Replacement failed")
+                            messagebox.showerror("Replace Failed", value)
+                        else:
+                            gui.text_results.insert("end", value)
+                            gui.replace_progress_var.set("Replace complete")
+                        gui.text_results.config(state="disabled")
+                        gui.text_results.see("1.0")
+                        return
+            except queue.Empty:
+                pass
+
+            gui.parent.after(100, check_events)
+
+        gui.parent.after(100, check_events)
 
 
     def clear_results(self):

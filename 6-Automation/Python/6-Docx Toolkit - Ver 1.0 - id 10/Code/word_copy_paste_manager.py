@@ -751,14 +751,7 @@ class WordCopyPasteManager:
 
             self._close_opened_source_documents()
             self.status.set(
-                f"Success: {len(sources)} document(s) inserted in filename order with original fonts and saved."
-            )
-            messagebox.showinfo(
-                "Completed",
-                f"{len(sources)} source document(s) were inserted in filename order with their original "
-                "fonts and formatting.\n\n"
-                "Numbered lists restart like the source document. Review page breaks and section layout, "
-                "especially if the documents use different page setups."
+                f"Copied {len(sources)} document(s) in filename order with original fonts and saved."
             )
             if legacy_documents:
                 messagebox.showwarning(
@@ -863,10 +856,8 @@ class WordCopyPasteManager:
                 # special route for the current selection.
                 target.FormattedText = source_range.FormattedText
             destination_doc.Save()
-            self.status.set("Success: selected Word content preserved with its original formatting.")
-            messagebox.showinfo(
-                "Completed",
-                "The selected content was inserted while preserving the original Word font and paragraph formatting."
+            self.status.set(
+                "Copied selected Word content with its original formatting and saved."
             )
         except Exception as exc:
             self._show_error(exc)

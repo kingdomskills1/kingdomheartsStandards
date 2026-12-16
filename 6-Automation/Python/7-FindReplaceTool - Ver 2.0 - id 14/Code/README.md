@@ -9,6 +9,7 @@ Run the automation from this Code directory. The project files and supporting mo
 ## Usage
 
 Review the Python entry points in this directory and run the appropriate script or executable from Windows.
+When using **Apply Replace**, the operation runs in the background; progress and the final per-file results appear in the application.
 
 ## Differences
 

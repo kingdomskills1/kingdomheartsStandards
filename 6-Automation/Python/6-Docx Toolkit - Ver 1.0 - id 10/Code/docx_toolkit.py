@@ -45,8 +45,11 @@ class HeadingGUI(tk.Tk):
         self._copy_paste_window = None
         self._append_window = None
         self._background_results = queue.Queue()
+        self.copy_status = tk.StringVar(value="")
 
         self.create_widgets()
+        self.bind_all("<Control-Up>", self._move_selected_file_up)
+        self.bind_all("<Control-Down>", self._move_selected_file_down)
         self.after(50, self._poll_background_results)
 
     def _run_in_background(self, operation, on_complete):
@@ -125,7 +128,10 @@ class HeadingGUI(tk.Tk):
         files_frame = ttk.Frame(left_frame)
         files_frame.pack(side="left", fill="both", expand=True)
 
-        ttk.Label(files_frame, text=".docx files").pack(anchor="w")
+        ttk.Label(
+            files_frame,
+            text=".docx files (Ctrl+Up/Down moves the selected file)",
+        ).pack(anchor="w")
 
         self.lst_files = tk.Listbox(files_frame, exportselection=False)
         self.lst_files.pack(fill="both", expand=True)
@@ -303,6 +309,16 @@ class HeadingGUI(tk.Tk):
             command=lambda: self.select_sources_view("Sources Summary")
         )
 
+        ttk.Label(
+            self,
+            textvariable=self.copy_status,
+            foreground="#145a32",
+            font=("Segoe UI", 9),
+        ).pack(fill="x", padx=8, pady=(0, 5))
+
+    def _show_copy_status(self, message):
+        self.copy_status.set(message)
+
     def select_folder(self):
         folder = filedialog.askdirectory()
         if folder:
@@ -316,7 +332,7 @@ class HeadingGUI(tk.Tk):
         clean = clean_name(self.folder_path.name)
         self.clipboard_clear()
         self.clipboard_append(clean)
-        messagebox.showinfo("Copied", "Clean folder name copied")
+        self._show_copy_status("Folder name copied to clipboard.")
 
     def open_docx_shrinker(self):
         try:
@@ -389,6 +405,35 @@ class HeadingGUI(tk.Tk):
             if not p.name.startswith("~$"):
                 self.files.append(p)
                 self.lst_files.insert(tk.END, p.name)
+
+    def _move_selected_file_up(self, event):
+        return self._move_selected_file(-1, event)
+
+    def _move_selected_file_down(self, event):
+        return self._move_selected_file(1, event)
+
+    def _move_selected_file(self, offset, event):
+        if event.widget.winfo_toplevel() is not self:
+            return
+
+        selection = self.lst_files.curselection()
+        if not selection:
+            return
+
+        index = selection[0]
+        target_index = index + offset
+        if target_index < 0 or target_index >= len(self.files):
+            return "break"
+
+        path = self.files.pop(index)
+        self.files.insert(target_index, path)
+        self.lst_files.delete(index)
+        self.lst_files.insert(target_index, path.name)
+        self.lst_files.selection_clear(0, tk.END)
+        self.lst_files.selection_set(target_index)
+        self.lst_files.activate(target_index)
+        self.lst_files.see(target_index)
+        return "break"
 
     def on_file_select(self, event=None):
         sel = self.lst_files.curselection()
@@ -626,6 +671,7 @@ class HeadingGUI(tk.Tk):
         if text:
             self.clipboard_clear()
             self.clipboard_append(text)
+            self._show_copy_status("Selected heading text copied to clipboard.")
 
     def on_heading_double_click(self, event=None):
         if not hasattr(self, "preview_heading_indices"):
@@ -749,12 +795,14 @@ class HeadingGUI(tk.Tk):
         name = clean_name(self.files[sel[0]].stem)
         self.clipboard_clear()
         self.clipboard_append(name)
+        self._show_copy_status("File name copied to clipboard.")
 
     def copy_preview_for_selected_file(self):
         text = self.txt_preview.get("1.0", tk.END).strip()
         if text:
             self.clipboard_clear()
             self.clipboard_append(text)
+            self._show_copy_status("Headings copied to clipboard.")
 
     def scroll_headings_upper(self):
         self.txt_preview.see("1.0")
@@ -807,6 +855,7 @@ class HeadingGUI(tk.Tk):
         if text:
             self.clipboard_clear()
             self.clipboard_append(text)
+            self._show_copy_status("Selected sources copied to clipboard.")
 
     def copy_sources(self):
         if not hasattr(self, "current_sources"):
@@ -816,7 +865,7 @@ class HeadingGUI(tk.Tk):
         if text:
             self.clipboard_clear()
             self.clipboard_append(text)
-            messagebox.showinfo("Copied", "Sources view copied")
+            self._show_copy_status("Sources view copied to clipboard.")
 
     def copy_source_summary(self):
         if not hasattr(self, "current_sources"):
@@ -824,7 +873,7 @@ class HeadingGUI(tk.Tk):
 
         self.clipboard_clear()
         self.clipboard_append(format_source_summary(self.current_sources))
-        messagebox.showinfo("Copied", "Source summary copied")
+        self._show_copy_status("Source summary copied to clipboard.")
 
 
 if __name__ == "__main__":

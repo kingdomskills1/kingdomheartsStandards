@@ -443,12 +443,13 @@ def replace_in_file_docx(path, tk_replace_widget, find_text,
 # end functions of replaced
 
 # ----------------- Main Replace Process -----------------
-def run_replace_process(gui, path, is_file, find_text, tk_replace_widget,
+def run_replace_process(path, is_file, find_text, replace_text,
+                        replacement_char_formats, apply_heading_format,
                         case_sensitive, regex, include_subfolders, txt, doc, pdf, content_type,
                         progress_callback=None):
 
-    gui.text_results.config(state="normal")
     last_progress = None
+    output_lines = []
 
     def report_progress(percent, message):
         nonlocal last_progress
@@ -459,17 +460,12 @@ def run_replace_process(gui, path, is_file, find_text, tk_replace_widget,
         if progress_callback is not None:
             progress_callback(percent, message)
     
-    # Ensure text_results is cleared at the beginning (optional based on your flow)
-    # gui.text_results.delete("1.0", "end")  # You might not want to clear, depending on your need
-
     total_replacements = 0
     files_with_replacements = 0
 
     files = get_files_to_process(path, is_file, include_subfolders, txt, doc, pdf)
-    gui.text_results.insert("end", f"Processing {len(files)} file(s)...\n\n")
+    output_lines.append(f"Processing {len(files)} file(s)...\n\n")
     report_progress(0, f"Starting replacement ({len(files)} file(s))")
-
-    replace_plain_text = extract_plain_text(tk_replace_widget)  # Extract replacement text
 
     for file_index, file_path in enumerate(files):
         file_replacements = 0
@@ -488,10 +484,10 @@ def run_replace_process(gui, path, is_file, find_text, tk_replace_widget,
                 flags = 0 if case_sensitive else re.IGNORECASE
 
                 if regex:
-                    new_content, count = re.subn(find_text, replace_plain_text, content, flags=flags)
+                    new_content, count = re.subn(find_text, replace_text, content, flags=flags)
                 else:
                     pattern = re.compile(re.escape(find_text), flags=flags)
-                    new_content, count = pattern.subn(replace_plain_text, content)
+                    new_content, count = pattern.subn(replace_text, content)
 
                 with open(file_path, "w", encoding="utf-8", errors="ignore") as f:
                     f.write(new_content)
@@ -502,14 +498,11 @@ def run_replace_process(gui, path, is_file, find_text, tk_replace_widget,
             # ---------- DOCX ----------
             elif file_path.lower().endswith(".docx"):
                 docx = Document(file_path)
-                char_formats = get_text_widget_char_formats(tk_replace_widget) or []
+                char_formats = replacement_char_formats or []
 
                 flags = 0 if case_sensitive else re.IGNORECASE
                 pattern = re.compile(find_text, flags) if regex else re.compile(re.escape(find_text), flags)
 
-                # Extract replacement text
-                replace_plain_text = extract_plain_text(tk_replace_widget)
-                apply_heading_format = gui.apply_heading_format_var.get()
                 table_content_types = ("tables", "tables_headings", "all")
                 table_paragraphs = (
                     count_table_paragraphs(docx.tables)
@@ -538,7 +531,7 @@ def run_replace_process(gui, path, is_file, find_text, tk_replace_widget,
                     if is_heading:
                         if apply_heading_format:
                             # Build simple char_formats list to avoid deleting text
-                            plain_formats = build_plain_char_formats(replace_plain_text)
+                            plain_formats = build_plain_char_formats(replace_text)
                             file_replacements += replace_paragraph_safe_inplace(para, pattern, plain_formats)
                             # Apply Word default Heading format
                             apply_word_heading_format(para)
@@ -558,7 +551,7 @@ def run_replace_process(gui, path, is_file, find_text, tk_replace_widget,
                         is_heading = p.style and p.style.name.startswith("Heading")
                         if is_heading:
                             if apply_heading_format:
-                                plain_formats = build_plain_char_formats(replace_plain_text)
+                                plain_formats = build_plain_char_formats(replace_text)
                                 file_replacements += replace_paragraph_safe_inplace(p, pattern, plain_formats)
                                 apply_word_heading_format(p)
                             else:
@@ -572,21 +565,17 @@ def run_replace_process(gui, path, is_file, find_text, tk_replace_widget,
 
             # ---------- PDF ---------- 
             elif file_path.lower().endswith(".pdf"):
-                gui.text_results.insert("end", f"PDF replace not supported: {file_path}\n")
+                output_lines.append(f"PDF replace not supported: {file_path}\n")
                 continue
 
             total_replacements += file_replacements
             if file_replacements > 0:
                 files_with_replacements += 1
 
-            # Append file replacement results and add a new line after each result
-            gui.text_results.insert(
-                "end",
-                f"{file_path} ({file_replacements} replacements)\n"
-            )
+            output_lines.append(f"{file_path} ({file_replacements} replacements)\n")
 
         except Exception as e:
-            gui.text_results.insert("end", f"Error in {file_path}: {e}\n")
+            output_lines.append(f"Error in {file_path}: {e}\n")
 
         file_progress = 1.0
         overall_percent = int((file_index + 1) * 100 / len(files)) if files else 100
@@ -595,14 +584,10 @@ def run_replace_process(gui, path, is_file, find_text, tk_replace_widget,
             f"Finished file {file_index + 1} of {len(files)}"
         )
 
-    # ---------- SUMMARY ----------
-    gui.text_results.insert(
-        "end",
+    output_lines.append(
         f"\nReplace complete.\n"
         f"Files with replacements: {files_with_replacements}\n"
         f"Total replacements made: {total_replacements}\n"
     )
-
-    gui.text_results.config(state="disabled")
-    gui.text_results.see("1.0")  # Scroll to top after completing
     report_progress(100, "Replace complete")
+    return "".join(output_lines)
