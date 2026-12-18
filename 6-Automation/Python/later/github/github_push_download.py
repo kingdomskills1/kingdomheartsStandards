@@ -1168,12 +1168,14 @@ class App(tk.Tk):
         dialog.rowconfigure(1, weight=1)
 
         ttk.Label(
-            dialog, text="Enter a commit message. Use Ctrl+Enter to submit."
+            dialog,
+            text="Enter a commit message, or load the last commit message to edit. "
+            "Use Ctrl+Enter to submit."
         ).grid(row=0, column=0, sticky="w", padx=12, pady=(12, 6))
         message_text = scrolledtext.ScrolledText(dialog, wrap="word", height=12)
         message_text.grid(row=1, column=0, sticky="nsew", padx=12, pady=6)
         buttons = ttk.Frame(dialog)
-        buttons.grid(row=2, column=0, sticky="e", padx=12, pady=(6, 12))
+        buttons.grid(row=2, column=0, sticky="ew", padx=12, pady=(6, 12))
 
         result = {"message": None}
 
@@ -1188,6 +1190,10 @@ class App(tk.Tk):
             submit()
             return "break"
 
+        ttk.Button(
+            buttons, text="Load last commit message",
+            command=lambda: self._load_last_commit_message(dialog, message_text)
+        ).pack(side="left")
         ttk.Button(buttons, text="Cancel", command=cancel).pack(side="right", padx=(6, 0))
         ttk.Button(buttons, text="Use message", command=submit).pack(side="right")
         dialog.protocol("WM_DELETE_WINDOW", cancel)
@@ -1199,6 +1205,25 @@ class App(tk.Tk):
         if parent.winfo_exists():
             parent.grab_set()
         return result["message"]
+
+    def _load_last_commit_message(self, parent, message_text):
+        try:
+            result = subprocess.run(
+                ["git", "-C", self.repo.get().strip(), "log", "-1", "--format=%B"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=NOWIN, env=ENV)
+            if result.returncode:
+                detail = result.stderr.strip()
+                raise RuntimeError(detail or "Git could not read the last commit message.")
+            message = result.stdout.rstrip("\r\n")
+            if not message:
+                raise RuntimeError("The repository has no commit message to load.")
+            message_text.delete("1.0", "end")
+            message_text.insert("1.0", message)
+            message_text.focus_set()
+        except (OSError, subprocess.SubprocessError, RuntimeError, tk.TclError) as e:
+            messagebox.showerror(
+                "Error", f"Could not load the last commit message: {e}", parent=parent)
 
     def _commit_files(self, repo, paths, untracked_paths, message):
         if untracked_paths:

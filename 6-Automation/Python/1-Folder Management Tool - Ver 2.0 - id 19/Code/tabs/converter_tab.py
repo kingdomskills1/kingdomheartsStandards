@@ -129,6 +129,20 @@ class ConverterTab:
     def choose_output(self):
         self.output_path = filedialog.askdirectory()
 
+    def _get_output_path(self, src, ext):
+        name = os.path.splitext(os.path.basename(src))[0]
+        candidate = os.path.join(self.output_path, f"{name}.{ext}")
+        source_path = os.path.normcase(os.path.realpath(os.path.abspath(src)))
+        candidate_path = os.path.normcase(os.path.realpath(os.path.abspath(candidate)))
+
+        suffix = 1
+        while os.path.exists(candidate) or candidate_path == source_path:
+            candidate = os.path.join(self.output_path, f"{name}_{suffix}.{ext}")
+            candidate_path = os.path.normcase(os.path.realpath(os.path.abspath(candidate)))
+            suffix += 1
+
+        return candidate
+
     def get_files(self):
 
         if os.path.isfile(self.input_path):
@@ -148,9 +162,7 @@ class ConverterTab:
 
         try:
             img = Image.open(src)
-            name = os.path.splitext(os.path.basename(src))[0]
-
-            out = os.path.join(self.output_path, f"{name}.{ext}")
+            out = self._get_output_path(src, ext)
 
             if ext in ["jpg", "jpeg"]:
                 img = img.convert("RGB")
@@ -179,14 +191,7 @@ class ConverterTab:
 
         try:
 
-            name = os.path.splitext(
-                os.path.basename(src)
-            )[0]
-
-            out = os.path.join(
-                self.output_path,
-                f"{name}.{ext}"
-            )
+            out = self._get_output_path(src, ext)
 
             import subprocess
             import json
@@ -290,14 +295,7 @@ class ConverterTab:
             import subprocess
             import json
 
-            name = os.path.splitext(
-                os.path.basename(src)
-            )[0]
-
-            out = os.path.join(
-                self.output_path,
-                f"{name}.{ext}"
-            )
+            out = self._get_output_path(src, ext)
 
             # GET DURATION
             probe_cmd = [
@@ -470,8 +468,7 @@ class ConverterTab:
         import time
 
         ext = self.target_format.get().lower()
-        name = os.path.splitext(os.path.basename(src))[0]
-        out = os.path.join(self.output_path, f"{name}.{ext}")
+        out = self._get_output_path(src, ext)
 
         try:
 
