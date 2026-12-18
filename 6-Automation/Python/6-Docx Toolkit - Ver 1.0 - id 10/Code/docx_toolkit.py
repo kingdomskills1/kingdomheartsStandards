@@ -13,6 +13,7 @@ from tkinter import ttk, filedialog, messagebox
 from docx_toolkit_core import (
     _numbered_heading_indices,
     extract_headings_with_sources_from_docx,
+    extract_document_text,
     format_source_summary,
     format_sources,
     number_headings,
@@ -118,6 +119,13 @@ class HeadingGUI(tk.Tk):
             text="Resize DOCX",
             command=self.open_docx_shrinker,
         ).pack(fill="x", pady=4)
+
+        self.export_text_button = ttk.Button(
+            frm_left_buttons,
+            text="Export\nText",
+            command=self.export_document_text,
+        )
+        self.export_text_button.pack(fill="x", pady=4)
 
         ttk.Button(
             frm_left_buttons,
@@ -784,6 +792,53 @@ class HeadingGUI(tk.Tk):
         self._run_in_background(
             lambda: save_heading_level_changes(source, destination, edits),
             finish_saving,
+        )
+
+    def export_document_text(self):
+        sel = self.lst_files.curselection()
+        if not sel:
+            messagebox.showinfo(
+                "No Document Selected",
+                "Select a DOCX file first.",
+                parent=self,
+            )
+            return
+
+        source = self.files[sel[0]]
+        out_file = filedialog.asksaveasfilename(
+            title="Export Document Text",
+            initialdir=str(source.parent),
+            initialfile=f"{source.stem}.txt",
+            defaultextension=".txt",
+            filetypes=[("Text files", "*.txt")],
+        )
+        if not out_file:
+            return
+
+        destination = Path(out_file)
+        self.export_text_button.configure(state="disabled")
+
+        def finish_export(_result, error):
+            self.export_text_button.configure(state="normal")
+            if error is not None:
+                messagebox.showerror(
+                    "Export failed",
+                    str(error),
+                    parent=self,
+                )
+                return
+            messagebox.showinfo(
+                "Exported",
+                f"Document text saved to:\n{destination}",
+                parent=self,
+            )
+
+        self._run_in_background(
+            lambda: destination.write_text(
+                extract_document_text(source),
+                encoding="utf-8",
+            ),
+            finish_export,
         )
 
     def copy_clean_filename(self):

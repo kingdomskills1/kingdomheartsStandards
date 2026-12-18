@@ -15,6 +15,9 @@ the preview pane. Press Delete in the image list to remove selected files from
 the folder after confirmation; Enter confirms and Escape cancels. Appending
 images requires Windows, Microsoft Word desktop, and `pywin32`.
 
+Select a DOCX file and click **Export Text** to save its paragraphs and table
+text, in document order, to a UTF-8 `.txt` file.
+
 ## Project Layout
 
 Run the automation from this Code directory. The project files and supporting modules are contained alongside this README.

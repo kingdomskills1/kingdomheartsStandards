@@ -10,6 +10,8 @@ from typing import List, Optional, Tuple
 import argparse
 import re
 from docx import Document
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 from docx.oxml.ns import qn
 
 MAX_LEVEL = 9
@@ -52,6 +54,27 @@ def extract_headings_from_docx(path: Path) -> List[Tuple[int, str]]:
             headings.append((level, p.text.strip()))
 
     return headings
+
+
+def extract_document_text(path: Path) -> str:
+    """Extract paragraph and table text from a DOCX in document order."""
+    doc = Document(path)
+
+    def extract_blocks(container) -> List[str]:
+        lines = []
+        for block in container.iter_inner_content():
+            if isinstance(block, Paragraph):
+                lines.append(block.text)
+            elif isinstance(block, Table):
+                for row in block.rows:
+                    cells = [
+                        "\n".join(extract_blocks(cell))
+                        for cell in row.cells
+                    ]
+                    lines.append("\t".join(cells))
+        return lines
+
+    return "\n".join(extract_blocks(doc))
 
 
 def is_source_paragraph(text: str) -> bool:
