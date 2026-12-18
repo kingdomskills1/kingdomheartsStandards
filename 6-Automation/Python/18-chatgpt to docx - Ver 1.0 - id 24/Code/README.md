@@ -1,4 +1,4 @@
-# ChatGPT to DOCX
+    # ChatGPT to DOCX
 
 A Windows desktop automation that converts public ChatGPT shared responses into formatted Microsoft Word DOCX documents.
 

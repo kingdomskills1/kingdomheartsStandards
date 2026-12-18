@@ -36,7 +36,7 @@ NOWIN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 UNITS = {"bytes": 1, "B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}
 PROG = re.compile(
-    r"Writing objects:\s+\d+%.*?,\s*([\d.]+)\s*(bytes|B|KiB|MiB|GiB)"
+    r"Writing objects:\s+(\d+)%.*?,\s*([\d.]+)\s*(bytes|B|KiB|MiB|GiB)"
     r"(?:\s*\|\s*([\d.]+)\s*(bytes|B|KiB|MiB|GiB)/s)?")
 
 
@@ -197,6 +197,7 @@ class GitHubDownloader:
         self.files_total = 0
         self._t = time.time()
         self._b = 0
+        self._transferred = 0
         self._speed = 0.0
 
     # ----- API -----
@@ -273,9 +274,10 @@ class GitHubDownloader:
         now = time.time()
         if force or now - self._t >= 0.5:
             dt = max(now - self._t, 1e-6)
-            inst = (self.done - self._b) / dt
-            self._speed = inst if self._speed == 0 else self._speed * 0.7 + inst * 0.3
-            self._t, self._b = now, self.done
+            if dt >= 0.5:
+                inst = (self._transferred - self._b) / dt
+                self._speed = inst if self._speed == 0 else self._speed * 0.7 + inst * 0.3
+                self._t, self._b = now, self._transferred
             self.progress(self.done, self.total, self.files_done, self.files_total, self._speed)
 
     def fetch_file(self, url, dest, size):
@@ -308,6 +310,7 @@ class GitHubDownloader:
                         break
                     fh.write(b)
                     self.done += len(b)
+                    self._transferred += len(b)
                     self._tick()
         os.replace(part, d)
         return "ok"
@@ -442,7 +445,7 @@ class DownloadTab(ttk.Frame):
                     done, total, fd, ft, speed = rest
                     mb = 1048576
                     if total:
-                        self.pb["value"] = min(done * 100 / total, 100)
+                        self.pb["value"] = min(done * 100 / total, 100 if fd >= ft else 99)
                     txt = f"{fd}/{ft} files   |   {done / mb:.1f} of {total / mb:.1f} MB"
                     if speed:
                         txt += f"   |   {speed / mb:.2f} MB/s"
@@ -526,7 +529,9 @@ class App(tk.Tk):
         self.total_bytes = None
         self.sent_done = 0
         self.cur_bytes = 0
+        self.chunk_pct = 0
         self.chunk_i, self.chunk_n = 0, 0
+        self.push_started = time.time()
         self.meter = None
         self.pushing = False
         self.proxy_error = False
@@ -534,6 +539,8 @@ class App(tk.Tk):
         self.last_up = 0
         self.t_start = time.time()
         self.speeds = deque(maxlen=90)
+        self.speed_ema = 0.0
+        self.est_chunk = 0
         self.accounts = []
         self.account_labels = {}
         self.repos = []
@@ -1373,7 +1380,13 @@ class App(tk.Tk):
 
     # ---------- credentials ----------
     def _base(self, proxy=False, username=None):
-        base = ["git", "-C", self.repo.get().strip(), "-c", "http.postBuffer=524288000"]
+        base = ["git", "-C", self.repo.get().strip()]
+        if proxy and self.meter is None:
+            # no byte meter: use git's default (streaming) buffer so its "Writing objects"
+            # percentage follows the real upload instead of jumping to 100% at once
+            base += ["-c", "http.postBuffer=1048576"]
+        else:
+            base += ["-c", "http.postBuffer=524288000"]
         if proxy and self.meter is not None:
             base += ["-c", f"http.proxy=http://127.0.0.1:{self.meter.port}"]
         if self.http11.get():
@@ -1621,33 +1634,82 @@ class App(tk.Tk):
             m = self.meter
             if m is not None and self.pushing:
                 up = m.up
-                self.speeds.append(max(up - self.last_up, 0))
+                sample = max(up - self.last_up, 0)
+                self.speeds.append(sample)
                 self.last_up = up
+                # smoothed speed (used for "time left"); ignores the idle seconds before upload starts
+                if self.speed_ema <= 0:
+                    self.speed_ema = float(sample)
+                else:
+                    self.speed_ema = 0.8 * self.speed_ema + 0.2 * sample
                 self._draw_graph()
-                self._show_live(self.sent_done + (up - self.base_up))
+                self._render(up - self.base_up, True)
         except Exception:
             pass
         self.after(1000, self._tick)
 
-    def _show_live(self, sent):
+    @staticmethod
+    def _fmt_eta(sec):
+        sec = int(max(sec, 1))
+        if sec >= 3600:
+            return f"{sec // 3600}h {sec % 3600 // 60:02d}m"
+        return f"{sec // 60}m {sec % 60:02d}s"
+
+    def _chunk_expected(self):
+        """Bytes this chunk needs on the wire. git's own 'Writing objects' size is the source:
+        at 100% it is the exact pack size. git's PERCENT is never used as upload progress,
+        because git reaches 100% as soon as the pack is in its buffer, long before it is sent."""
+        if self.cur_bytes > 0:
+            pct = max(self.chunk_pct, 1)
+            pack = self.cur_bytes if self.chunk_pct >= 100 else self.cur_bytes * 100 / pct
+        else:
+            pack = self.est_chunk
+        return int(pack * 1.01 + 2048) if pack else 0
+
+    def _overall(self, sent_chunk, running):
+        """-> (bytes done, bytes expected in total) for the whole push, from real bytes."""
+        i, n = self.chunk_i, self.chunk_n
+        if i <= 0 or n <= 0:
+            return 0, 0
+        if running:
+            prev_avg = self.sent_done / (i - 1) if i > 1 else 0
+            cur_total = max(self._chunk_expected() or prev_avg, sent_chunk)
+            avg = (self.sent_done + cur_total) / i
+            return self.sent_done + sent_chunk, self.sent_done + cur_total + (n - i) * avg
+        avg = self.sent_done / i
+        return self.sent_done, self.sent_done + (n - i) * avg
+
+    def _render(self, sent_chunk, running, completed=False):
         mb = 1024 * 1024
-        data = list(self.speeds)
-        now = data[-1] if data else 0
-        avg = sum(data[-5:]) / max(len(data[-5:]), 1)
-        txt = f"Uploaded {sent / mb:.2f} MB"
-        total = self.total_bytes
-        if total:
-            pct = min(sent * 100 / total, 100)
-            left = max(total - sent, 0)
-            txt += f" of ~{total / mb:.1f} MB ({pct:.0f}%)   |   left ~{left / mb:.2f} MB"
-            self.pb["value"] = pct
-        txt += f"   |   now {now / mb:.2f} MB/s ({now * 8 / 1e6:.1f} Mbps)"
-        if total and avg > 0 and sent < total:
-            eta = int((total - sent) / avg)
-            txt += f"   |   about {eta // 60}m {eta % 60}s left"
-        el = int(time.time() - self.t_start)
+        done, total = self._overall(sent_chunk, running)
+        frac = 1.0 if completed else (min(done / total, 0.99) if total > 0 else 0.0)
+        self.pb["value"] = frac * 100
+        txt = f"Uploaded {done / mb:.2f} MB"
+        if total > 0 and not completed:
+            txt += f" of about {total / mb:.1f} MB"
+        txt += f"   |   push progress {frac * 100:.0f}%"
+        speed = self.speed_ema
+        if running:
+            txt += f"   |   now {speed / mb:.2f} MB/s ({speed * 8 / 1e6:.1f} Mbps)"
+            exp = self._chunk_expected()
+            if self.chunk_pct >= 100 and exp and sent_chunk >= exp * 0.995:
+                txt += "   |   all data sent, waiting for GitHub to finish\u2026"
+            elif total > done and speed > 1024:
+                txt += f"   |   about {self._fmt_eta((total - done) / speed)} left"
+            else:
+                txt += "   |   calculating time left\u2026"
+        if self.chunk_n:
+            txt += f"   |   chunk {self.chunk_i}/{self.chunk_n}"
+        el = int(time.time() - self.push_started)
         txt += f"   |   time {el // 60}:{el % 60:02d}"
         self.up.set(txt)
+
+    def _show_bytes(self, sent, total, speed, ci, cn, chunk_pct, active, completed):
+        if self.meter is not None and active:
+            return  # the live meter updates this line every second
+        if speed and not completed:
+            self.speed_ema = float(speed)
+        self._render(self.cur_bytes if active else 0, active, completed)
 
     def _draw_graph(self):
         c = self.graph
@@ -1666,31 +1728,9 @@ class App(tk.Tk):
         c.create_text(4, 2, anchor="nw", fill="#666666",
                       text=f"upload speed per second (last {len(data)} s)   peak {peak / 1048576:.2f} MB/s")
 
-    def _show_bytes(self, sent, total, speed, ci, cn):
-        if self.meter is not None and self.pushing:
-            return  # the live meter updates this line every second
-        mb = 1024 * 1024
-        if total:
-            pct = min(sent * 100 / total, 100)
-            left = max(total - sent, 0)
-            txt = (f"Uploaded {min(sent, total) / mb:.1f} MB of ~{total / mb:.1f} MB ({pct:.0f}%)"
-                   f"   |   left ~{left / mb:.1f} MB")
-            self.pb["value"] = pct
-        else:
-            left = 0
-            txt = f"Uploaded {sent / mb:.1f} MB"
-        if speed:
-            txt += f"   |   {speed / mb:.2f} MB/s"
-            if left > 0:
-                eta = int(left / speed)
-                txt += f"   |   about {eta // 60}m {eta % 60}s left"
-        if cn:
-            txt += f"   |   chunk {ci}/{cn}"
-        self.up.set(txt)
-
-    def _emit_bytes(self, speed=0):
+    def _emit_bytes(self, speed=0, completed=False):
         self.q.put(("bytes", self.sent_done + self.cur_bytes, self.total_bytes,
-                    speed, self.chunk_i, self.chunk_n))
+                    speed, self.chunk_i, self.chunk_n, self.chunk_pct, self.pushing, completed))
 
     def _progress(self, text):
         if "Writing objects" not in text:
@@ -1698,8 +1738,9 @@ class App(tk.Tk):
         m = PROG.search(text)
         if not m:
             return
-        self.cur_bytes = int(float(m.group(1)) * UNITS[m.group(2)])
-        speed = int(float(m.group(3)) * UNITS[m.group(4)]) if m.group(3) else 0
+        self.chunk_pct = int(m.group(1))
+        self.cur_bytes = int(float(m.group(2)) * UNITS[m.group(3)])
+        speed = int(float(m.group(4)) * UNITS[m.group(5)]) if m.group(4) else 0
         self._emit_bytes(speed)
 
     def _estimate_size(self, remote, branch):
@@ -1791,6 +1832,8 @@ class App(tk.Tk):
     def _run(self):
         self.meter = None
         self.speeds.clear()
+        self.speed_ema = 0.0
+        self.est_chunk = 0
         if self.live.get():
             try:
                 self.meter = CountingProxy()
@@ -1837,8 +1880,11 @@ class App(tk.Tk):
         if self.kill_flag:
             self.q.put(("log", "Stopped."))
             return
+        self.push_started = time.time()
+        self.est_chunk = int(self.total_bytes // total) if self.total_bytes else 0
         if self.total_bytes:
-            self.q.put(("log", f"Estimated upload size: about {self.total_bytes / 1048576:.1f} MB."))
+            self.q.put(("log", f"Pre-push pack estimate: about {self.total_bytes / 1048576:.1f} MB "
+                               "(actual push size may differ)."))
         self._emit_bytes()
 
         for i, tip in enumerate(tips, 1):
@@ -1850,6 +1896,7 @@ class App(tk.Tk):
                 return
             self.q.put(("log", f"--- Chunk {i}/{total} ({tip[:8]}) ---"))
             self.cur_bytes = 0
+            self.chunk_pct = 0
             self.chunk_i = i
             self.auth_error = False
             self.proxy_error = False
@@ -1869,7 +1916,10 @@ class App(tk.Tk):
                 return
             self.sent_done += real
             self.cur_bytes = 0
-            self._emit_bytes()
+            self.chunk_pct = 100
+            if i == total:
+                self.total_bytes = self.sent_done
+            self._emit_bytes(completed=(i == total))
             self.q.put(("status", f"Chunk {i}/{total} done."))
 
         if self.pause_flag:
