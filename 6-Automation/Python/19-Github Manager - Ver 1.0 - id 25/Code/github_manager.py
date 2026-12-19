@@ -47,6 +47,12 @@ def git(repo, *args):
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
+def repository_root(path):
+    path = os.path.abspath(path)
+    rc, root, _ = git(path, "rev-parse", "--show-toplevel")
+    return os.path.normpath(root) if rc == 0 else path
+
+
 class CountingProxy:
     """Tiny local HTTPS-tunnel proxy (127.0.0.1 only). Git sends its push through it, and it
     counts the real bytes sent to the server (up) and received from it (down)."""
@@ -666,14 +672,15 @@ class App(tk.Tk):
                 for repo in saved_repos:
                     if not isinstance(repo, str) or not repo.strip():
                         continue
-                    saved_repo = os.path.abspath(repo.strip())
+                    saved_repo = repository_root(repo.strip())
                     key = os.path.normcase(saved_repo)
                     if key not in seen_repos:
                         self.repos.append(saved_repo)
                         seen_repos.add(key)
             current_repo = self.repo.get().strip()
             if current_repo:
-                current_repo = os.path.abspath(current_repo)
+                current_repo = repository_root(current_repo)
+                self.repo.set(current_repo)
                 known = {os.path.normcase(repo) for repo in self.repos}
                 if os.path.normcase(current_repo) not in known:
                     self.repos.append(current_repo)
@@ -707,6 +714,7 @@ class App(tk.Tk):
             self.chunk.set(d.get("chunk", 1))
             self.minutes.set(d.get("minutes", 0))
             self.http11.set(d.get("http11", True))
+            self._save()
         except Exception:
             pass
 
@@ -787,10 +795,13 @@ class App(tk.Tk):
     def browse(self):
         p = filedialog.askdirectory()
         if p:
-            self.repo.set(p)
+            self.repo.set(repository_root(p))
             self.select_repo()
 
     def select_repo(self, _event=None):
+        path = self.repo.get().strip()
+        if path:
+            self.repo.set(repository_root(path))
         self.branch.set("")
         rc, out, _ = git(self.repo.get().strip(), "remote")
         remotes = out.splitlines() if rc == 0 else []
@@ -1249,7 +1260,8 @@ class App(tk.Tk):
         path = path.strip()
         if not path:
             return
-        path = os.path.abspath(path)
+        path = repository_root(path)
+        self.repo.set(path)
         known = {os.path.normcase(repo) for repo in self.repos}
         if os.path.normcase(path) not in known:
             self.repos.append(path)
