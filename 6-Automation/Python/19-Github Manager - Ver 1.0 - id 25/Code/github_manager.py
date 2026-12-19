@@ -13,6 +13,8 @@ approve, the login is saved in Windows Credential Manager, so later pushes
 stores your password or token itself. Multiple GitHub usernames can be saved
 and selected for pushes. Sign-in does not test repository permissions; access
 is checked when you push.
+After a successful push, the selected account is remembered as that repository's
+default account.
 
 Requirements: Python 3.8+ (tkinter included) and Git for Windows in PATH.
 """
@@ -45,12 +47,6 @@ def git(repo, *args):
         ["git", "-C", repo, *args], capture_output=True, text=True,
         encoding="utf-8", errors="replace", creationflags=NOWIN, env=ENV)
     return r.returncode, r.stdout.strip(), r.stderr.strip()
-
-
-def repository_root(path):
-    path = os.path.abspath(path)
-    rc, root, _ = git(path, "rev-parse", "--show-toplevel")
-    return os.path.normpath(root) if rc == 0 else path
 
 
 class CountingProxy:
@@ -549,6 +545,7 @@ class App(tk.Tk):
         self.est_chunk = 0
         self.accounts = []
         self.account_labels = {}
+        self.repo_accounts = {}
         self.repos = []
         self._build()
         self._load()
@@ -591,6 +588,7 @@ class App(tk.Tk):
         self.account_selector = ttk.Combobox(
             f, textvariable=self.user, values=self.accounts, width=27, state="readonly")
         self.account_selector.grid(row=3, column=1, sticky="w", padx=5)
+        self.account_selector.bind("<<ComboboxSelected>>", self.select_account)
         ttk.Label(f, text="(sign in to add accounts)").grid(
             row=3, column=2, sticky="w")
 
@@ -672,15 +670,14 @@ class App(tk.Tk):
                 for repo in saved_repos:
                     if not isinstance(repo, str) or not repo.strip():
                         continue
-                    saved_repo = repository_root(repo.strip())
+                    saved_repo = os.path.abspath(repo.strip())
                     key = os.path.normcase(saved_repo)
                     if key not in seen_repos:
                         self.repos.append(saved_repo)
                         seen_repos.add(key)
             current_repo = self.repo.get().strip()
             if current_repo:
-                current_repo = repository_root(current_repo)
-                self.repo.set(current_repo)
+                current_repo = os.path.abspath(current_repo)
                 known = {os.path.normcase(repo) for repo in self.repos}
                 if os.path.normcase(current_repo) not in known:
                     self.repos.append(current_repo)
@@ -705,7 +702,18 @@ class App(tk.Tk):
                     if account in self.accounts and isinstance(label, str) and label.strip()
                     and label.strip() != account
                 }
+            saved_repo_accounts = d.get("repo_accounts", {})
+            if isinstance(saved_repo_accounts, dict):
+                self.repo_accounts = {
+                    self._repo_key(repo): username.strip()
+                    for repo, username in saved_repo_accounts.items()
+                    if isinstance(repo, str) and repo.strip()
+                    and isinstance(username, str) and username.strip()
+                }
             self.account_selector["values"] = self._account_values()
+            repo_account = self.repo_accounts.get(self._repo_key(self.repo.get()))
+            if repo_account in self.accounts:
+                selected_user = repo_account
             if not isinstance(selected_user, str) or selected_user not in self.accounts:
                 selected_user = self.accounts[0] if self.accounts else ""
             self.user.set(self._account_label(selected_user) if selected_user else "")
@@ -714,7 +722,6 @@ class App(tk.Tk):
             self.chunk.set(d.get("chunk", 1))
             self.minutes.set(d.get("minutes", 0))
             self.http11.set(d.get("http11", True))
-            self._save()
         except Exception:
             pass
 
@@ -726,10 +733,12 @@ class App(tk.Tk):
                            "branch": self.branch.get(), "user": self._selected_account(),
                            "accounts": self.accounts,
                            "account_labels": self.account_labels,
+                           "repo_accounts": self.repo_accounts,
                            "chunk": self.chunk.get(), "minutes": self.minutes.get(),
                            "http11": self.http11.get()}, fh)
-        except Exception:
-            pass
+        except (OSError, TypeError, ValueError) as e:
+            self.log(f"ERROR: Could not save settings: {e}")
+            self.status.set("Could not save settings.")
 
     def log(self, text):
         self.logbox.config(state="normal")
@@ -754,6 +763,23 @@ class App(tk.Tk):
             if self._account_label(username) == selected_label:
                 return username
         return ""
+
+    @staticmethod
+    def _repo_key(repo):
+        repo = repo.strip()
+        return os.path.normcase(os.path.abspath(repo)) if repo else ""
+
+    def _select_repo_account(self):
+        username = self.repo_accounts.get(self._repo_key(self.repo.get()))
+        if username in self.accounts:
+            self.user.set(self._account_label(username))
+
+    def select_account(self, _event=None):
+        username = self._selected_account()
+        if not username:
+            return
+        self.status.set(f"Pushes will use '{self._account_label(username)}' ({username}).")
+        self._save()
 
     def _poll(self):
         try:
@@ -780,6 +806,12 @@ class App(tk.Tk):
                     self.b_rename.config(state="normal" if self.accounts else "disabled")
                     self.b_forget.config(state="normal" if self.accounts else "disabled")
                     self._save()
+                elif kind == "repo_account":
+                    repo, username = rest
+                    if username in self.accounts:
+                        self.repo_accounts[self._repo_key(repo)] = username
+                        self._save()
+                        self.log(f"Saved '{username}' as the default push account for this repository.")
                 elif kind == "progress":
                     self.pb["maximum"] = max(rest[1], 1)
                     self.pb["value"] = rest[0]
@@ -795,13 +827,10 @@ class App(tk.Tk):
     def browse(self):
         p = filedialog.askdirectory()
         if p:
-            self.repo.set(repository_root(p))
+            self.repo.set(p)
             self.select_repo()
 
     def select_repo(self, _event=None):
-        path = self.repo.get().strip()
-        if path:
-            self.repo.set(repository_root(path))
         self.branch.set("")
         rc, out, _ = git(self.repo.get().strip(), "remote")
         remotes = out.splitlines() if rc == 0 else []
@@ -809,6 +838,7 @@ class App(tk.Tk):
         if remotes and "origin" not in remotes:
             remote = remotes[0]
         self.remote.set(remote)
+        self._select_repo_account()
         self.detect()
         self._save()
 
@@ -1260,8 +1290,7 @@ class App(tk.Tk):
         path = path.strip()
         if not path:
             return
-        path = repository_root(path)
-        self.repo.set(path)
+        path = os.path.abspath(path)
         known = {os.path.normcase(repo) for repo in self.repos}
         if os.path.normcase(path) not in known:
             self.repos.append(path)
@@ -1861,12 +1890,14 @@ class App(tk.Tk):
 
     def _run_inner(self):
         remote, branch = self.remote.get().strip(), self.branch.get().strip()
+        push_account = self._selected_account()
+        repo_key = self._repo_key(self.repo.get())
         n = max(1, self.chunk.get())
         minutes = max(0, self.minutes.get())
         deadline = time.time() + minutes * 60 if minutes else None
 
         self.q.put(("status", "Checking what the server already has…"))
-        fetch_rc = self._run_stream(self._base() + ["fetch", remote, branch])
+        fetch_rc = self._run_stream(self._base(username=push_account) + ["fetch", remote, branch])
         if self.kill_flag:
             self.q.put(("log", "Stopped."))
             return
@@ -1917,7 +1948,7 @@ class App(tk.Tk):
             self.last_up = self.base_up
             self.t_start = time.time()
             self.pushing = True
-            rc = self._run_stream(self._base(proxy=True) +
+            rc = self._run_stream(self._base(proxy=True, username=push_account) +
                                   ["push", "--progress", remote, f"{tip}:refs/heads/{branch}"])
             self.pushing = False
             real = (m.up - self.base_up) if m else self.cur_bytes
@@ -1938,6 +1969,8 @@ class App(tk.Tk):
             self.q.put(("log", "Paused. Press Start / Resume to continue."))
             self.q.put(("status", "Paused."))
         else:
+            if push_account:
+                self.q.put(("repo_account", repo_key, push_account))
             self.q.put(("log", "All commits pushed."))
             self.q.put(("status", "Finished."))
 
