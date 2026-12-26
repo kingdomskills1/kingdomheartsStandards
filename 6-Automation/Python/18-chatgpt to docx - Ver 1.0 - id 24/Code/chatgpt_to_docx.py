@@ -1424,6 +1424,83 @@ def _normalize_widget_text(text):
     return "".join(parts)
 
 
+_EXERCISES_DECLARATION_RE = re.compile(
+    r"\{@body\s+const\s+exercises\s*=\s*\[(?P<items>.*?)^\s*\]\s*\}",
+    re.MULTILINE | re.DOTALL,
+)
+_EXERCISE_ITEM_RE = re.compile(
+    r'\{\s*q\s*:\s*(?P<question>"(?:\\.|[^"\\])*")\s*,'
+    r'\s*hint\s*:\s*(?P<hint>"(?:\\.|[^"\\])*")\s*,'
+    r'\s*answer\s*:\s*"(?:\\.|[^"\\])*"\s*,?\s*\}',
+    re.DOTALL,
+)
+_EXERCISE_STATE_RE = re.compile(
+    r"\{@body\s+const\s+\[revealed,\s*setRevealed\]\s*=\s*DIL\.useState\(\[\]\)\s*\}"
+)
+_BOX_TAG_RE = re.compile(r"</?box\b[^>]*>", re.IGNORECASE)
+
+
+def _normalize_exercise_widgets(text):
+    """Render supported interactive exercise widgets as static questions/hints."""
+    search_from = 0
+    while True:
+        declaration = _EXERCISES_DECLARATION_RE.search(text, search_from)
+        if declaration is None:
+            return text
+
+        items = list(_EXERCISE_ITEM_RE.finditer(declaration.group("items")))
+        unparsed = _EXERCISE_ITEM_RE.sub("", declaration.group("items"))
+        if not items or re.sub(r"[\s,]", "", unparsed):
+            search_from = declaration.end()
+            continue
+
+        state = _EXERCISE_STATE_RE.search(text, declaration.end())
+        if state is None:
+            search_from = declaration.end()
+            continue
+        root = re.search(r"<box\b[^>]*>", text[state.end():], re.IGNORECASE)
+        if root is None:
+            search_from = state.end()
+            continue
+
+        root_start = state.end() + root.start()
+        depth = 0
+        component_end = None
+        for tag in _BOX_TAG_RE.finditer(text, root_start):
+            if tag.group().startswith("</"):
+                depth -= 1
+                if depth == 0:
+                    component_end = tag.end()
+                    break
+            elif not tag.group().rstrip().endswith("/>"):
+                depth += 1
+        if component_end is None:
+            search_from = root_start
+            continue
+
+        component = text[root_start:component_end]
+        start_match = re.search(r"\{i\s*\+\s*(\d+)\}", component)
+        first_number = int(start_match.group(1)) if start_match else 1
+        rendered = []
+        for offset, item in enumerate(items):
+            question = json.loads(item.group("question"))
+            hint = json.loads(item.group("hint"))
+            rendered.extend(
+                (
+                    f"Exercise {first_number + offset}",
+                    question,
+                    f"Hint: {hint}",
+                    "",
+                )
+            )
+        text = (
+            text[:declaration.start()]
+            + "\n".join(rendered).rstrip()
+            + text[component_end:]
+        )
+        search_from = declaration.start() + len("\n".join(rendered).rstrip())
+
+
 _BADGE_STYLES = {  # color name -> (text color, background fill)
     "success": ("1B7F3B", "DFF5E6"),
     "danger": ("B42318", "FDE7E6"),
@@ -3375,6 +3452,7 @@ def _add_response_text(
     code_screenshots=(),
 ):
     text = _replace_entity_tags(text)
+    text = _normalize_exercise_widgets(text)
     text = _normalize_widget_text(text)
     table_screenshots = list(table_screenshots)
     code_screenshots = list(code_screenshots)
