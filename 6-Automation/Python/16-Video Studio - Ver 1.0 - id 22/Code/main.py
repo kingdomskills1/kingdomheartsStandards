@@ -72,6 +72,7 @@ JOIN_EXPORT_FILTERS = {
 }
 
 WM_LBUTTONDBLCLK = 0x0203
+WM_KEYDOWN = 0x0100
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
@@ -80,6 +81,7 @@ WM_RBUTTONUP = 0x0205
 WM_MOUSEWHEEL = 0x020A
 MK_LBUTTON = 0x0001
 MK_RBUTTON = 0x0002
+VK_SPACE = 0x20
 
 
 class VideoDoubleClickFilter(QAbstractNativeEventFilter):
@@ -97,6 +99,13 @@ class VideoDoubleClickFilter(QAbstractNativeEventFilter):
         if native_message.hWnd != self.player_window.active_video_hwnd:
             return False, 0
 
+        if (
+            native_message.message == WM_KEYDOWN
+            and native_message.wParam == VK_SPACE
+        ):
+            if not (int(native_message.lParam) & (1 << 30)):
+                QTimer.singleShot(0, self.player_window.toggle_play_pause)
+            return True, 0
         if native_message.message == WM_LBUTTONDBLCLK:
             QTimer.singleShot(0, self.player_window.toggle_fullscreen)
             return True, 0
@@ -838,7 +847,10 @@ class VideoPlayer(QMainWindow):
         playback_menu = self.menuBar().addMenu("&Playback")
         play_action = QAction("Play / Pause", self)
         play_action.setShortcut(Qt.Key.Key_Space)
+        play_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        play_action.setAutoRepeat(False)
         play_action.triggered.connect(self.toggle_play_pause)
+        self.addAction(play_action)
         playback_menu.addAction(play_action)
 
         stop_action = QAction("Stop", self)
