@@ -1,7 +1,7 @@
 """
-GitHub Push & Download (GUI)
+GitHub Push & Cloud Files (GUI)
   Tab 1 "Push Service"     - resumable git push (v2: browser sign-in)
-  Tab 2 "Download Service" - download public files / folders from GitHub links
+  Tab 2 "Cloud Files"   - browse, download, delete, upload in a cloud repo (no clone)
 
 Resume: unpushed commits are pushed in small chunks. Whatever reached the
 server stays there, and the next run continues from the first missing commit.
@@ -18,11 +18,14 @@ default account.
 
 Requirements: Python 3.8+ (tkinter included) and Git for Windows in PATH.
 """
+import base64
+import hashlib
 import json
 import os
 import queue
 import re
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -33,13 +36,34 @@ from collections import deque
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
+try:
+    import certifi
+except ImportError:
+    TLS_CONTEXT = ssl.create_default_context()
+else:
+    TLS_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+
 CFG = os.path.join(os.path.expanduser("~"), ".resumable_push.json")
+CLOUD_CFG = os.path.join(os.path.expanduser("~"), ".resumable_push_cloud.json")
 NOWIN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 UNITS = {"bytes": 1, "B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}
 PROG = re.compile(
     r"Writing objects:\s+(\d+)%.*?,\s*([\d.]+)\s*(bytes|B|KiB|MiB|GiB)"
     r"(?:\s*\|\s*([\d.]+)\s*(bytes|B|KiB|MiB|GiB)/s)?")
+
+
+def open_url(request, timeout):
+    try:
+        return urllib.request.urlopen(request, timeout=timeout, context=TLS_CONTEXT)
+    except urllib.error.URLError as error:
+        if isinstance(error.reason, ssl.SSLCertVerificationError):
+            raise RuntimeError(
+                "GitHub's HTTPS certificate could not be verified. "
+                "Update trusted certificates with "
+                "'python -m pip install --upgrade certifi' and check Windows date and time."
+            ) from error
+        raise
 
 
 def git(repo, *args):
@@ -145,12 +169,9 @@ class CountingProxy:
                     pass
 
 
-# ======================================================================
-#  Download service
-# ======================================================================
-DL_CFG = os.path.join(os.path.expanduser("~"), ".resumable_push_download.json")
+# Shared GitHub API settings and file helpers
 API = "https://api.github.com"
-UA = {"User-Agent": "ResumablePushDownloader/1.0", "Accept": "application/vnd.github+json"}
+UA = {"User-Agent": "ResumablePush/1.0", "Accept": "application/vnd.github+json"}
 
 
 def lp(path):
@@ -167,358 +188,942 @@ def safe_name(name):
     return s or "_"
 
 
-def parse_github_url(url):
-    """-> (owner, repo, kind, rest). kind: 'blob' | 'tree' | 'raw'. rest = segments after it
-    (branch + path, not yet split, because branch names may contain '/')."""
-    u = urllib.parse.urlparse(url.strip())
-    if u.netloc.lower() not in ("github.com", "www.github.com"):
-        raise ValueError(f"Not a github.com link: {url}")
-    parts = [urllib.parse.unquote(p) for p in u.path.split("/") if p]
-    if len(parts) < 2:
-        raise ValueError("Link must look like https://github.com/owner/repo/blob/branch/path")
-    owner, repo = parts[0], parts[1]
+def parse_github_repo_url(url):
+    """Return the owner and repository from a GitHub repository URL."""
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.netloc.lower() not in ("github.com", "www.github.com"):
+        raise ValueError("Enter a GitHub repository URL.")
+    parts = [urllib.parse.unquote(part) for part in parsed.path.split("/") if part]
+    if len(parts) != 2:
+        raise ValueError("Enter a repository URL such as https://github.com/owner/repository.git.")
+    owner, repo = parts
     if repo.endswith(".git"):
         repo = repo[:-4]
-    if len(parts) == 2:
-        return owner, repo, "tree", []          # whole repository (default branch)
-    if parts[2] not in ("blob", "tree", "raw") or len(parts) < 4:
-        raise ValueError("Link must contain /blob/... (file) or /tree/... (folder)")
-    return owner, repo, parts[2], parts[3:]
+    if not owner or not repo:
+        raise ValueError("The repository URL must include an owner and repository name.")
+    return owner, repo
 
 
-class GitHubDownloader:
-    """No UI code here. log(text) and progress(done_bytes, total_bytes, files_done, files_total, speed)
-    are callbacks."""
+def collect_upload_files(path):
+    """Return (local path, relative GitHub path) pairs for a file or folder."""
+    if os.path.islink(path):
+        raise ValueError("Choose a regular file or folder, not a symbolic link.")
+    if os.path.isfile(path):
+        return [(path, os.path.basename(path))]
+    if not os.path.isdir(path):
+        raise ValueError("Choose an existing local file or folder.")
 
-    def __init__(self, log, progress, token=""):
-        self.log, self.progress, self.token = log, progress, token.strip()
-        self.stop = False
-        self.done = 0
-        self.total = 0
-        self.files_done = 0
-        self.files_total = 0
-        self._t = time.time()
-        self._b = 0
-        self._transferred = 0
-        self._speed = 0.0
+    def raise_walk_error(error):
+        raise error
 
-    # ----- API -----
-    def _request(self, url, extra=None):
-        h = dict(UA)
-        if self.token and url.startswith(API):
-            h["Authorization"] = "Bearer " + self.token
-        h.update(extra or {})
-        return urllib.request.Request(url, headers=h)
+    files = []
+    for root, directories, filenames in os.walk(
+        path, onerror=raise_walk_error, followlinks=False
+    ):
+        linked_directories = [
+            name for name in directories if os.path.islink(os.path.join(root, name))
+        ]
+        if linked_directories:
+            raise ValueError("The selected folder contains a symbolic link.")
+        directories[:] = sorted(name for name in directories if name != ".git")
+        for name in sorted(filenames):
+            local_path = os.path.join(root, name)
+            if os.path.islink(local_path):
+                raise ValueError("The selected folder contains a symbolic link.")
+            if not os.path.isfile(local_path):
+                raise ValueError(f"The selected folder contains a non-file item: {name}")
+            relative_path = os.path.relpath(local_path, path).replace(os.sep, "/")
+            files.append((local_path, relative_path))
+    if not files:
+        raise ValueError("The selected folder contains no files to upload.")
+    return sorted(files, key=lambda item: item[1].casefold())
 
-    def api_contents(self, owner, repo, path, ref):
-        url = f"{API}/repos/{owner}/{repo}/contents/{urllib.parse.quote(path, safe='/')}"
-        if ref:
-            url += "?ref=" + urllib.parse.quote(ref, safe="")
-        try:
-            with urllib.request.urlopen(self._request(url), timeout=30) as r:
-                return json.load(r)
-        except urllib.error.HTTPError as e:
-            if e.code == 403 and e.headers.get("X-RateLimit-Remaining") == "0":
-                raise RuntimeError("GitHub API rate limit reached (60 requests/hour without a token). "
-                                   "Wait a while, or paste a GitHub token in the Token box.") from None
-            raise
 
-    def resolve(self, owner, repo, kind, rest):
-        """Split branch/path (branch names may contain '/') by trying each possible split."""
-        if not rest:
-            return None, "", self.api_contents(owner, repo, "", None)
-        for i in range(1, len(rest) + 1):
-            ref, path = "/".join(rest[:i]), "/".join(rest[i:])
-            if kind != "tree" and not path:
-                break
-            try:
-                return ref, path, self.api_contents(owner, repo, path, ref)
-            except urllib.error.HTTPError as e:
-                if e.code == 404:
-                    continue
-                raise
-        raise ValueError("Could not find this file/folder. Check that the repository is public "
-                         "and the link is correct.")
+class Progress:
+    """Shared between the worker thread (writes) and the window (reads)."""
 
-    def walk(self, owner, repo, ref, listing, local_dir, items):
-        for it in listing:
-            if self.stop:
-                return
-            name = safe_name(it["name"])
-            if it["type"] == "file" and it.get("download_url"):
-                items.append((it["download_url"], os.path.join(local_dir, name), it.get("size", 0)))
-            elif it["type"] == "dir":
-                self.log(f"Reading folder: {it['path']}")
-                self.walk(owner, repo, ref, self.api_contents(owner, repo, it["path"], ref),
-                          os.path.join(local_dir, name), items)
-            else:
-                self.log(f"Skipped (not a normal file): {it['path']}")
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.start("Working", 0, 0)
+        self.active = False
 
-    def plan(self, links, dest):
-        items = []
-        for link in links:
-            if self.stop:
-                break
-            owner, repo, kind, rest = parse_github_url(link)
-            ref, path, data = self.resolve(owner, repo, kind, rest)
-            if isinstance(data, dict):
-                if data.get("type") != "file" or not data.get("download_url"):
-                    raise ValueError(f"Cannot download this item: {link}")
-                items.append((data["download_url"], os.path.join(dest, safe_name(data["name"])),
-                              data.get("size", 0)))
-            else:
-                base = safe_name(path.split("/")[-1] if path else repo)
-                self.walk(owner, repo, ref, data, os.path.join(dest, base), items)
-        return items
+    def start(self, action, total_bytes, total_files):
+        with self.lock:
+            self.active = True
+            self.action, self.total, self.files_total = action, total_bytes, total_files
+            self.done = self.current = self.files_done = self.moved = 0
+            self.step = ""
+            self.began = time.time()
+            self.samples = deque()
 
-    # ----- download -----
-    def _tick(self, force=False):
-        now = time.time()
-        if force or now - self._t >= 0.5:
-            dt = max(now - self._t, 1e-6)
-            if dt >= 0.5:
-                inst = (self._transferred - self._b) / dt
-                self._speed = inst if self._speed == 0 else self._speed * 0.7 + inst * 0.3
-                self._t, self._b = now, self._transferred
-            self.progress(self.done, self.total, self.files_done, self.files_total, self._speed)
+    def update(self, current, moved):
+        """current = bytes done of the present file, moved = bytes just transferred."""
+        with self.lock:
+            self.current = current
+            self.moved += moved
 
-    def fetch_file(self, url, dest, size):
-        d = lp(dest)
-        os.makedirs(os.path.dirname(d), exist_ok=True)
-        if os.path.isfile(d) and os.path.getsize(d) == size:
+    def file_done(self, size):
+        with self.lock:
             self.done += size
-            return "skipped"
-        part = d + ".part"
-        have = os.path.getsize(part) if os.path.isfile(part) else 0
-        if have > size:
-            os.remove(part)
-            have = 0
-        if have == size and size > 0:
-            os.replace(part, d)
-            self.done += size
-            return "ok"
-        extra = {"Range": f"bytes={have}-"} if have else {}
-        with urllib.request.urlopen(self._request(url, extra), timeout=30) as r:
-            if have and r.status != 206:
-                have = 0                       # server ignored Range: start over
-            else:
-                self.done += have
-            with open(part, "ab" if have else "wb") as fh:
-                while True:
-                    if self.stop:
-                        return "stopped"
-                    b = r.read(65536)
-                    if not b:
-                        break
-                    fh.write(b)
-                    self.done += len(b)
-                    self._transferred += len(b)
-                    self._tick()
-        os.replace(part, d)
-        return "ok"
-
-    def run(self, links, dest):
-        self.log("Reading the link(s) from GitHub…")
-        items = self.plan(links, dest)
-        if self.stop:
-            self.log("Stopped.")
-            return
-        if not items:
-            self.log("Nothing to download (empty folder).")
-            return
-        self.total = sum(s for _, _, s in items)
-        self.files_total = len(items)
-        self.log(f"{len(items)} file(s), {self.total / 1048576:.1f} MB. Downloading to: {dest}")
-        self._t, self._b = time.time(), 0
-        failed = []
-        for url, local, size in items:
-            if self.stop:
-                break
-            rel = os.path.relpath(local, dest)
-            result = None
-            for attempt in range(1, 4):
-                before = self.done
-                try:
-                    result = self.fetch_file(url, local, size)
-                    break
-                except Exception as e:
-                    self.done = before          # the next try resumes from the .part file
-                    self.log(f"  {rel}: {e} (try {attempt}/3)")
-                    time.sleep(2 * attempt)
-            if result == "stopped":
-                break
-            if result is None:
-                failed.append(rel)
-                continue
+            self.current = 0
             self.files_done += 1
-            self.log(("Skipped (already there): " if result == "skipped" else "Downloaded: ") + rel)
-            self._tick(True)
-        self._tick(True)
-        if self.stop:
-            self.log("Stopped. Press Download again to continue; finished files are skipped "
-                     "and partial files resume.")
-        elif failed:
-            self.log(f"Finished with {len(failed)} failed file(s). Press Download again to retry them:")
-            for f in failed:
-                self.log("  " + f)
+
+    def snapshot(self):
+        with self.lock:
+            now = time.time()
+            self.samples.append((now, self.moved))
+            while now - self.samples[0][0] > 10:       # speed over the last 10 seconds
+                self.samples.popleft()
+            then, moved = self.samples[0]
+            speed = (self.moved - moved) / (now - then) if now - then >= 1 else 0
+            return (self.action, self.done + self.current, self.total, self.files_done,
+                    self.files_total, self.step, speed, now - self.began)
+
+
+class CountingBody:
+    """Request body that reports how much of it has been sent."""
+
+    def __init__(self, data, report):
+        self.data, self.report, self.position = memoryview(data), report, 0
+
+    def read(self, size=-1):
+        end = len(self.data) if size is None or size < 0 else self.position + size
+        block = bytes(self.data[self.position:end])
+        self.position += len(block)
+        if block:
+            self.report(self.position / len(self.data), len(block))
+        return block
+
+
+def clock(seconds):
+    hours, rest = divmod(int(seconds), 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours}h {minutes}m" if hours else f"{minutes}m {seconds}s"
+
+
+class GitHubRepoClient:
+    """GitHub API operations for the Cloud Files tab (no clone, no UI code)."""
+
+    EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+    def __init__(self, token, owner, repo, stop):
+        self.token, self.stop = token, stop
+        self.base = (f"{API}/repos/{urllib.parse.quote(owner, safe='')}/"
+                     f"{urllib.parse.quote(repo, safe='')}")
+
+    def check_stop(self):
+        if self.stop.is_set():
+            raise RuntimeError("Stopped by user.")
+
+    def _open(self, path, method="GET", data=None, accept=None, timeout=60, report=None):
+        headers = dict(UA)
+        headers["Authorization"] = "Bearer " + self.token
+        if accept:
+            headers["Accept"] = accept
+        body = None
+        if data is not None:
+            body = json.dumps(data).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+            # allow for a very slow connection (about 10 KB/s)
+            timeout = max(timeout, len(body) // 10000)
+            if report:
+                headers["Content-Length"] = str(len(body))
+                body = CountingBody(body, report)
+        request = urllib.request.Request(
+            self.base + path, data=body, headers=headers, method=method)
+        try:
+            return open_url(request, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            try:
+                detail = json.loads(error.read().decode("utf-8", "replace")).get("message", "")
+            except (ValueError, AttributeError):
+                detail = ""
+            text = f"GitHub returned {error.code} {error.reason}: {detail}"
+            if error.code == 404:
+                text += " (check the URL and that this account can access the repository)"
+            raise RuntimeError(text) from None
+
+    def _json(self, path, method="GET", data=None, report=None):
+        with self._open(path, method, data, report=report) as response:
+            return json.load(response)
+
+    def info(self):
+        return self._json("")
+
+    def branches(self):
+        names, page = [], 1
+        while True:
+            batch = self._json(f"/branches?per_page=100&page={page}")
+            names += [b["name"] for b in batch]
+            if len(batch) < 100:
+                return names
+            page += 1
+
+    def snapshot(self, branch):
+        """-> (commit sha, tree sha, {path: entry}) for every file and folder."""
+        data = self._json("/branches/" + urllib.parse.quote(branch, safe=""))
+        commit = data["commit"]["sha"]
+        root = data["commit"]["commit"]["tree"]["sha"]
+        tree = self._json(f"/git/trees/{root}?recursive=1")
+        if not tree.get("truncated"):
+            return commit, root, {e["path"]: e for e in tree["tree"]}
+        # very large repository: read it folder by folder
+        entries, pending = {}, [("", root)]
+        while pending:
+            self.check_stop()
+            prefix, sha = pending.pop()
+            part = self._json(f"/git/trees/{sha}")
+            if part.get("truncated"):
+                raise RuntimeError(f"Folder too large to list completely: {prefix or '/'}")
+            for e in part["tree"]:
+                e["path"] = prefix + e["path"]
+                entries[e["path"]] = e
+                if e["type"] == "tree":
+                    pending.append((e["path"] + "/", e["sha"]))
+        return commit, root, entries
+
+    def download(self, sha, destination, size, report=None):
+        """Download one file by its blob id (works for private repositories too)."""
+        target = lp(destination)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        part = target + ".part"
+        got = 0
+        with self._open(f"/git/blobs/{sha}", accept="application/vnd.github.raw+json") as r:
+            with open(part, "wb") as fh:
+                while True:
+                    self.check_stop()
+                    block = r.read(65536)
+                    if not block:
+                        break
+                    fh.write(block)
+                    got += len(block)
+                    if report:
+                        report(got, len(block))
+        if got != size:
+            raise RuntimeError(f"Incomplete download ({got} of {size} bytes).")
+        os.replace(part, target)
+
+    def create_blob(self, content, report=None):
+        data = {"content": base64.b64encode(content).decode("ascii"), "encoding": "base64"}
+        def sent(fraction, size):
+            self.check_stop()          # Stop also works in the middle of a big file
+            if report:
+                # base64 makes the request about 4/3 the size of the file
+                report(int(fraction * len(content)), size * 3 // 4)
+        return self._json("/git/blobs", "POST", data, report=sent)["sha"]
+
+    def commit(self, branch, parent, root, changes, message):
+        """Apply all changes as ONE commit. Fails safely if the branch moved meanwhile."""
+        self.check_stop()
+        if root is None:
+            tree = self.EMPTY_TREE
         else:
-            self.log("All files downloaded.")
+            tree = self._json("/git/trees", "POST", {"base_tree": root, "tree": changes})["sha"]
+        new = self._json("/git/commits", "POST",
+                         {"message": message, "tree": tree, "parents": [parent]})["sha"]
+        self._json("/git/refs/heads/" + urllib.parse.quote(branch, safe="/"),
+                   "PATCH", {"sha": new, "force": False})
 
 
-class DownloadTab(ttk.Frame):
-    def __init__(self, parent):
+def git_blob_sha(content):
+    return hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()
+
+
+class CloudTab(ttk.Frame):
+    """Cloud file manager: browse, download, delete and upload without cloning."""
+
+    def __init__(self, parent, app):
         super().__init__(parent, padding=10)
+        self.app = app
         self.q = queue.Queue()
-        self.dl = None
-        self.url_text = None
-        self.dest = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
-        self.token = tk.StringVar()
-        self.info = tk.StringVar(value="Paste GitHub link(s), choose a folder, press Download.")
+        self.stop_flag = threading.Event()
+        self.busy = False
+        self.app_busy = False
+        self.account_name = ""
+        self.known_accounts = None
+        self.account = tk.StringVar()
+        self.url = tk.StringVar()
+        self.branch = tk.StringVar()
+        self.message = tk.StringVar()
+        self.keep_folder = tk.BooleanVar(value=True)
+        self.detail = tk.StringVar()
+        self.progress = Progress()
+        self.spinning = False
+        self.failed = False
+        self.status = tk.StringVar(value="Choose an account, paste a repository URL, press Open.")
+        self.repo = None          # (owner, name) of the opened repository
+        self.can_push = True
+        self.entries = {}         # path -> GitHub tree entry
+        self.paths = {}           # tree item id -> path
+        self.uploaded_blobs = set()  # lets a retry skip files already sent
+        self.saved = []           # [{"url", "account"}], most recently opened first
         self._build()
-        self._load()
+        self._load_saved()
         self.after(100, self._poll)
+
+    # ----- saved repositories -----
+    def _load_saved(self):
+        try:
+            with open(CLOUD_CFG, encoding="utf-8") as fh:
+                items = json.load(fh).get("repos", [])
+            self.saved = [
+                {"url": i["url"], "account": i.get("account", "")} for i in items
+                if isinstance(i, dict) and isinstance(i.get("url"), str)]
+        except (OSError, ValueError, AttributeError, TypeError):
+            self.saved = []
+        self.url_entry["values"] = [i["url"] for i in self.saved]
+        if self.saved:          # start with the last opened repository and its account
+            self.url.set(self.saved[0]["url"])
+            self.account_name = self.saved[0]["account"]
+
+    def _write_saved(self):
+        self.url_entry["values"] = [i["url"] for i in self.saved]
+        try:
+            with open(CLOUD_CFG, "w", encoding="utf-8") as fh:    # no passwords or tokens
+                json.dump({"repos": self.saved}, fh, indent=2)
+        except OSError as error:
+            self._log(f"ERROR: Could not save the repository list: {error}")
+
+    def _remember(self, repo):
+        url = f"https://github.com/{repo[0]}/{repo[1]}.git"
+        self.saved = [i for i in self.saved if i["url"].casefold() != url.casefold()]
+        self.saved.insert(0, {"url": url, "account": self.account_name})
+        self.url.set(url)
+        self._write_saved()
+
+    def choose_saved(self, _event=None):
+        if self.busy or self.app_busy:
+            return
+        url = self.url.get()
+        account = next((i["account"] for i in self.saved if i["url"] == url), "")
+        if account in self.app.accounts:
+            self.account_name = account
+            self.account.set(self.app._account_label(account))
+        self.open_repo()
+
+    def forget_url(self):
+        url = self.url.get().strip()
+        remaining = [i for i in self.saved if i["url"].casefold() != url.casefold()]
+        if len(remaining) == len(self.saved):
+            self.status.set("This URL is not in the saved list.")
+            return
+        self.saved = remaining
+        self.url.set("")
+        self._clear_repo()
+        self._write_saved()
+        self.status.set("Removed from the saved list. Nothing was changed on GitHub.")
 
     def _build(self):
         self.columnconfigure(1, weight=1)
-        ttk.Label(self, text="GitHub link(s)\n(one per line:\nfile /blob/… or\nfolder /tree/…)").grid(
-            row=0, column=0, sticky="nw")
-        self.url_text = tk.Text(self, height=5, wrap="none")
-        self.url_text.grid(row=0, column=1, columnspan=2, sticky="we", padx=5)
+        self.rowconfigure(3, weight=3)
+        self.rowconfigure(9, weight=1)
 
-        ttk.Label(self, text="Save to folder").grid(row=1, column=0, sticky="w", pady=6)
-        ttk.Entry(self, textvariable=self.dest).grid(row=1, column=1, sticky="we", padx=5)
-        ttk.Button(self, text="Browse…", command=self.browse).grid(row=1, column=2)
+        ttk.Label(self, text="Account").grid(row=0, column=0, sticky="w")
+        self.account_box = ttk.Combobox(self, textvariable=self.account, state="readonly", width=30)
+        self.account_box.grid(row=0, column=1, sticky="w", padx=5)
+        self.account_box.bind("<<ComboboxSelected>>", self.choose_account)
+        self.b_signin = ttk.Button(self, text="Sign in with browser", command=self.app.signin)
+        self.b_signin.grid(row=0, column=2, sticky="we")
 
-        ttk.Label(self, text="Token (optional)").grid(row=2, column=0, sticky="w")
-        ttk.Entry(self, textvariable=self.token, show="*", width=40).grid(row=2, column=1, sticky="w", padx=5)
-        ttk.Label(self, text="only needed if GitHub says 'rate limit'").grid(row=2, column=2, sticky="w")
+        ttk.Label(self, text="Repository URL").grid(row=1, column=0, sticky="w", pady=4)
+        self.url_entry = ttk.Combobox(self, textvariable=self.url)
+        self.url_entry.bind("<<ComboboxSelected>>", self.choose_saved)
+        self.url_entry.grid(row=1, column=1, sticky="we", padx=5)
+        self.url_entry.bind("<Return>", lambda _e: self.open_repo())
+        self.b_open = ttk.Button(self, text="Open", command=self.open_repo)
+        self.b_open.grid(row=1, column=2, sticky="we")
+        self.b_forget_url = ttk.Button(self, text="Remove from list", command=self.forget_url)
+        self.b_forget_url.grid(row=1, column=3, sticky="we", padx=(3, 0))
+
+        ttk.Label(self, text="Branch").grid(row=2, column=0, sticky="w")
+        self.branch_box = ttk.Combobox(self, textvariable=self.branch, state="readonly", width=30)
+        self.branch_box.grid(row=2, column=1, sticky="w", padx=5)
+        self.branch_box.bind("<<ComboboxSelected>>", lambda _e: self.refresh())
+        self.b_refresh = ttk.Button(self, text="Refresh", command=self.refresh)
+        self.b_refresh.grid(row=2, column=2, sticky="we")
+
+        frame = ttk.Frame(self)
+        frame.grid(row=3, column=0, columnspan=4, sticky="nsew", pady=5)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        self.tree = ttk.Treeview(frame, columns=("size",), selectmode="extended", height=10)
+        self.tree.heading("#0", text="Name  (Ctrl / Shift + click selects several)")
+        self.tree.heading("size", text="Size")
+        self.tree.column("size", width=110, stretch=False, anchor="e")
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.bind("<F2>", lambda _e: self.rename_selected())
 
         bar = ttk.Frame(self)
-        bar.grid(row=3, column=0, columnspan=3, sticky="w", pady=8)
-        self.b_go = ttk.Button(bar, text="Download", command=self.start)
-        self.b_stop = ttk.Button(bar, text="Stop", command=self.stop, state="disabled")
-        self.b_open = ttk.Button(bar, text="Open folder", command=self.open_folder)
-        self.b_clear = ttk.Button(bar, text="Clear log", command=self.clear_log)
-        for b in (self.b_go, self.b_stop, self.b_open, self.b_clear):
+        bar.grid(row=4, column=0, columnspan=4, sticky="we")
+        self.b_download = ttk.Button(bar, text="Download…", command=self.download_selected)
+        self.b_rename = ttk.Button(bar, text="Rename…", command=self.rename_selected)
+        self.b_delete = ttk.Button(bar, text="Delete…", command=self.delete_selected)
+        self.b_files = ttk.Button(bar, text="Upload files…", command=self.upload_files)
+        self.b_folder = ttk.Button(bar, text="Upload folder…", command=self.upload_folder)
+        self.b_stop = ttk.Button(bar, text="Stop", command=self.stop_flag.set, state="disabled")
+        for b in (self.b_download, self.b_rename, self.b_delete, self.b_files, self.b_folder, self.b_stop):
             b.pack(side="left", padx=3)
+        ttk.Checkbutton(bar, text="Keep folder name when uploading",
+                        variable=self.keep_folder).pack(side="left", padx=8)
 
-        self.pb = ttk.Progressbar(self, mode="determinate", maximum=100)
-        self.pb.grid(row=4, column=0, columnspan=3, sticky="we")
-        ttk.Label(self, textvariable=self.info, font=("Segoe UI", 11, "bold")).grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=4)
-        self.logbox = scrolledtext.ScrolledText(self, height=14, state="disabled")
-        self.logbox.grid(row=6, column=0, columnspan=3, sticky="nsew")
-        self.rowconfigure(6, weight=1)
+        ttk.Label(self, text="Commit message").grid(row=5, column=0, sticky="w", pady=4)
+        ttk.Entry(self, textvariable=self.message).grid(
+            row=5, column=1, columnspan=3, sticky="we", padx=5)
+        ttk.Label(self, textvariable=self.status).grid(row=6, column=0, columnspan=4, sticky="w")
+        self.bar = ttk.Progressbar(self, mode="determinate", maximum=100)
+        self.bar.grid(row=7, column=0, columnspan=4, sticky="we", pady=3)
+        ttk.Label(self, textvariable=self.detail, font=("Segoe UI", 11, "bold")).grid(
+            row=8, column=0, columnspan=4, sticky="w")
+        self.logbox = scrolledtext.ScrolledText(self, height=6, state="disabled")
+        self.logbox.grid(row=9, column=0, columnspan=4, sticky="nsew")
 
-    def _load(self):
-        try:
-            with open(DL_CFG, encoding="utf-8") as fh:
-                d = json.load(fh)
-            self.dest.set(d.get("dest", self.dest.get()))
-            self.url_text.insert("1.0", d.get("links", ""))
-        except Exception:
-            pass
+    # ----- accounts -----
+    def _sync_accounts(self):
+        accounts = list(self.app.accounts)
+        previous = self.account_name
+        if accounts != self.known_accounts:
+            new = [a for a in accounts if a not in (self.known_accounts or [])]
+            if self.known_accounts is not None and new:
+                self.account_name = new[0]
+            if self.account_name not in accounts:
+                selected = self.app._selected_account()
+                self.account_name = selected or (accounts[0] if accounts else "")
+            self.known_accounts = accounts
+        self.account_box["values"] = self.app._account_values()
+        label = self.app._account_label(self.account_name) if self.account_name else ""
+        if self.account.get() != label:
+            self.account.set(label)
+        if previous != self.account_name:
+            self._clear_repo()
 
-    def _save(self):
-        try:
-            with open(DL_CFG, "w", encoding="utf-8") as fh:   # the token is never saved
-                json.dump({"dest": self.dest.get(), "links": self.url_text.get("1.0", "end").strip()}, fh)
-        except Exception:
-            pass
+    def choose_account(self, _event=None):
+        for username in self.app.accounts:
+            if self.app._account_label(username) == self.account.get():
+                if username != self.account_name:
+                    self.account_name = username
+                    self._clear_repo()
+                    self.status.set(f"Using '{username}'. Press Open to load the repository.")
 
-    def log(self, text):
+    def _clear_repo(self):
+        self.repo = None
+        self.entries, self.paths = {}, {}
+        self.branch.set("")
+        self.branch_box["values"] = []
+        self.tree.delete(*self.tree.get_children())
+
+    # ----- plumbing -----
+    def set_app_busy(self, busy):
+        self.app_busy = busy
+        self._update_controls()
+
+    def _update_controls(self):
+        locked = self.busy or self.app_busy
+        state = "disabled" if locked else "normal"
+        for w in (self.b_signin, self.b_open, self.b_refresh, self.b_download, self.b_rename,
+                  self.b_delete, self.b_files, self.b_folder, self.url_entry,
+                  self.b_forget_url):
+            w.config(state=state)
+        for w in (self.account_box, self.branch_box):
+            w.config(state="disabled" if locked else "readonly")
+        self.b_stop.config(state="normal" if self.busy else "disabled")
+
+    def _log(self, text):
         self.logbox.config(state="normal")
         self.logbox.insert("end", text + "\n")
         self.logbox.see("end")
         self.logbox.config(state="disabled")
 
-    def clear_log(self):
-        self.logbox.config(state="normal")
-        self.logbox.delete("1.0", "end")
-        self.logbox.config(state="disabled")
+    def log(self, text):
+        self.q.put(("log", text))
+
+    def say(self, text):
+        self.q.put(("status", text))
 
     def _poll(self):
         try:
             while True:
                 kind, *rest = self.q.get_nowait()
                 if kind == "log":
-                    self.log(rest[0])
-                elif kind == "prog":
-                    done, total, fd, ft, speed = rest
-                    mb = 1048576
-                    if total:
-                        self.pb["value"] = min(done * 100 / total, 100 if fd >= ft else 99)
-                    txt = f"{fd}/{ft} files   |   {done / mb:.1f} of {total / mb:.1f} MB"
-                    if speed:
-                        txt += f"   |   {speed / mb:.2f} MB/s"
-                        if total > done:
-                            eta = int((total - done) / speed)
-                            txt += f"   |   about {eta // 60}m {eta % 60}s left"
-                    self.info.set(txt)
+                    self._log(rest[0])
+                elif kind == "status":
+                    self.status.set(rest[0])
+                elif kind == "opened":
+                    self._show_opened(*rest)
+                elif kind == "tree":
+                    self._show_tree(*rest)
                 elif kind == "done":
-                    self.b_go.config(state="normal")
-                    self.b_stop.config(state="disabled")
+                    self._finish_progress()
+                    self.busy = False
+                    self.app._busy(False)
+                    self._update_controls()
         except queue.Empty:
             pass
+        if self.busy:
+            self._draw_progress()
+        if not (self.busy or self.app_busy):
+            self._sync_accounts()
         self.after(100, self._poll)
 
-    def browse(self):
-        p = filedialog.askdirectory()
-        if p:
-            self.dest.set(p)
+    def _spin(self, on):
+        if on != self.spinning:
+            self.spinning = on
+            self.bar.stop()
+            self.bar.config(mode="indeterminate" if on else "determinate")
+            if on:
+                self.bar.start(12)
 
-    def open_folder(self):
-        p = self.dest.get().strip()
-        if not os.path.isdir(p):
+    def _draw_progress(self):
+        action, done, total, files_done, files_total, step, speed, elapsed = self.progress.snapshot()
+        if step or not total:          # no measurable size: moving bar and elapsed time
+            self._spin(True)
+            self.detail.set(f"{step or action}…   |   {clock(elapsed)} elapsed")
             return
-        try:
-            if os.name == "nt":
-                os.startfile(p)
-            else:
-                subprocess.Popen(["xdg-open", p])
-        except Exception:
-            pass
+        self._spin(False)
+        percent = min(done * 100 / total, 99)     # 100% only after GitHub confirms
+        self.bar["value"] = percent
+        text = (f"{action}: {percent:.0f}%   |   {files_done}/{files_total} files   |   "
+                f"{self._size(done)} of {self._size(total)}")
+        if speed:
+            text += (f"   |   {self._size(speed)}/s   |   about "
+                     f"{clock(max(total - done, 0) / speed)} left")
+        self.detail.set(f"{text}   |   {clock(elapsed)} elapsed")
 
-    def start(self):
-        links = [l.strip() for l in self.url_text.get("1.0", "end").splitlines() if l.strip()]
-        dest = self.dest.get().strip()
-        if not links:
-            messagebox.showerror("Error", "Paste at least one GitHub link.")
-            return
-        if not dest:
-            messagebox.showerror("Error", "Choose a folder to save into.")
-            return
-        self._save()
-        self.pb["value"] = 0
-        self.info.set("Starting…")
-        self.dl = GitHubDownloader(lambda t: self.q.put(("log", t)),
-                                   lambda *a: self.q.put(("prog", *a)), self.token.get())
-        self.b_go.config(state="disabled")
-        self.b_stop.config(state="normal")
+    def _finish_progress(self):
+        action, done, total, files_done, files_total, _step, _speed, elapsed = self.progress.snapshot()
+        self.progress.active = False
+        self._spin(False)
+        if self.failed or self.stop_flag.is_set():
+            self.bar["value"] = min(done * 100 / total, 99) if total else 0
+            word = "stopped" if self.stop_flag.is_set() else "did not finish"
+            self.detail.set(f"{action} {word} after {clock(elapsed)}.")
+        else:
+            self.bar["value"] = 100
+            self.detail.set(f"{action}: 100% done in {clock(elapsed)}.")
+
+    def _run(self, repo, operation):
+        """Run operation(client) in the background with the selected account's saved login."""
+        account = self.account_name
+        command = ["git", "-c", "credential.helper=manager",
+                   "-c", f"credential.https://github.com.username={account}",
+                   "credential", "fill"]
+        self.stop_flag.clear()
+        self.busy = True
+        self.app._busy(True)
+        self._update_controls()
+        self.status.set("Working…")
+        self.failed = False
+        self.progress.start("Loading", 0, 0)
 
         def work():
             try:
-                self.dl.run(links, dest)
-            except urllib.error.HTTPError as e:
-                self.q.put(("log", f"ERROR: GitHub answered {e.code} {e.reason}. "
-                                   "Is the repository public and the link correct?"))
-            except Exception as e:
-                self.q.put(("log", f"ERROR: {e}"))
+                token = self._get_token(command, account)
+                operation(GitHubRepoClient(token, repo[0], repo[1], self.stop_flag))
+            except Exception as error:
+                self.failed = True
+                self.log(f"ERROR: {error}")
+                self.say("Operation did not finish. See the log.")
             finally:
                 self.q.put(("done",))
         threading.Thread(target=work, daemon=True).start()
 
-    def stop(self):
-        if self.dl:
-            self.dl.stop = True
-            self.info.set("Stopping…")
+    @staticmethod
+    def _get_token(command, account):
+        data = f"protocol=https\nhost=github.com\nusername={account}\n\n"
+        try:
+            result = subprocess.run(
+                command, input=data, text=True, capture_output=True,
+                encoding="utf-8", errors="replace", creationflags=NOWIN, env=ENV, timeout=30)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError("Could not read the saved GitHub login. Sign in again.") from error
+        values = dict(line.partition("=")[::2] for line in result.stdout.splitlines())
+        token = values.get("password", "").strip()
+        if result.returncode or not token:
+            raise RuntimeError("No saved GitHub login was found for this account. Sign in again.")
+        return token
+
+    def _ready(self, write=False):
+        if self.busy or self.app_busy:
+            return False
+        if not self.repo or not self.branch.get():
+            messagebox.showerror("Cloud Files", "Open a repository first.", parent=self)
+            return False
+        if write and not self.can_push:
+            messagebox.showerror(
+                "Cloud Files", f"'{self.account_name}' can read this repository "
+                "but cannot change it.", parent=self)
+            return False
+        return True
+
+    # ----- open and browse -----
+    def open_repo(self):
+        if self.busy or self.app_busy:
+            return
+        if not self.account_name:
+            messagebox.showerror("Cloud Files", "Sign in and choose an account first.", parent=self)
+            return
+        try:
+            repo = parse_github_repo_url(self.url.get())
+        except ValueError as error:
+            messagebox.showerror("Cloud Files", str(error), parent=self)
+            return
+        self._clear_repo()
+
+        def op(client):
+            record = client.info()
+            branches = client.branches()
+            if not branches:
+                raise RuntimeError("This repository is empty. Add a README on github.com first.")
+            default = record.get("default_branch")
+            branch = default if default in branches else branches[0]
+            can_push = (record.get("permissions") or {}).get("push", True)
+            self.q.put(("opened", repo, branches, branch, can_push))
+            self._load_tree(client, branch)
+        self._run(repo, op)
+
+    def _show_opened(self, repo, branches, branch, can_push):
+        self.repo, self.can_push = repo, can_push
+        self._remember(repo)
+        self.branch_box["values"] = branches
+        self.branch.set(branch)
+
+    def _load_tree(self, client, branch):
+        self.say("Reading folders and files…")
+        _commit, _root, entries = client.snapshot(branch)
+        self.q.put(("tree", entries))
+
+    def refresh(self):
+        if self._ready():
+            branch = self.branch.get()
+            self.entries, self.paths = {}, {}
+            self.tree.delete(*self.tree.get_children())
+            self._run(self.repo, lambda client: self._load_tree(client, branch))
+
+    def _show_tree(self, entries):
+        opened = {self.paths[i] for i in self.paths
+                  if self.tree.exists(i) and self.tree.item(i, "open")}
+        self.tree.delete(*self.tree.get_children())
+        self.entries = entries
+        self.tree.insert("", "end", iid="root", text="/ (repository root)", open=True)
+        self.paths = {"root": ""}
+        ids = {"": "root"}
+        ordered = sorted(entries, key=lambda p: (
+            p.count("/"), entries[p]["type"] != "tree", p.casefold()))
+        for number, path in enumerate(ordered):
+            entry = entries[path]
+            parent, _, name = path.rpartition("/")
+            if parent not in ids:
+                continue
+            is_dir = entry["type"] == "tree"
+            size = "" if is_dir else self._size(entry.get("size", 0))
+            iid = f"n{number}"
+            self.tree.insert(ids[parent], "end", iid=iid, values=(size,), open=path in opened,
+                             text=("📁 " if is_dir else "📄 ") + name)
+            ids[path] = iid
+            self.paths[iid] = path
+        files = sum(e["type"] == "blob" for e in entries.values())
+        self.status.set(f"{files} file(s) on branch {self.branch.get()}.")
+
+    @staticmethod
+    def _size(n):
+        if n < 1024:
+            return f"{n} B"
+        if n < 1048576:
+            return f"{n / 1024:.1f} KB"
+        return f"{n / 1048576:.1f} MB"
+
+    def _selected_paths(self):
+        """Selected paths, without items already inside a selected folder."""
+        chosen = {self.paths[i] for i in self.tree.selection() if i in self.paths}
+        if "" in chosen:
+            return [""]
+        return sorted(p for p in chosen
+                      if not any(p.startswith(o + "/") for o in chosen if o != p))
+
+    def _files_under(self, path, entries):
+        return [p for p, e in entries.items()
+                if e["type"] != "tree" and (not path or p == path or p.startswith(path + "/"))]
+
+    # ----- download -----
+    def download_selected(self):
+        if not self._ready():
+            return
+        chosen = self._selected_paths()
+        if not chosen:
+            messagebox.showinfo("Download", "Select files or folders first.", parent=self)
+            return
+        folder = filedialog.askdirectory(title="Save into folder")
+        if not folder:
+            return
+        jobs, targets = [], set()
+        for top in chosen:
+            strip = top.rpartition("/")[0]
+            for path in self._files_under(top, self.entries):
+                entry = self.entries[path]
+                if entry["type"] != "blob":
+                    self.log(f"Skipped submodule: {path}")
+                    continue
+                relative = path[len(strip) + 1:] if strip else path
+                parts = [safe_name(p) for p in relative.split("/")]
+                if not top:
+                    parts.insert(0, safe_name(self.repo[1]))
+                if any(p in (".", "..") or "\\" in p for p in parts):
+                    self.log(f"Skipped unsafe path: {path}")
+                    continue
+                target = os.path.join(folder, *parts)
+                if os.path.normcase(target) in targets:
+                    self.log(f"Skipped (same local name as another file): {path}")
+                    continue
+                targets.add(os.path.normcase(target))
+                jobs.append((path, target, entry["sha"], entry.get("size", 0)))
+        if not jobs:
+            self.status.set("Nothing to download.")
+            return
+        existing = sum(os.path.exists(lp(j[1])) for j in jobs)
+        if existing and not messagebox.askyesno(
+                "Replace local files", f"{existing} local file(s) will be replaced. Continue?",
+                parent=self):
+            return
+
+        def op(client):
+            failed = 0
+            self.progress.start("Download", sum(j[3] for j in jobs), len(jobs))
+            for number, (path, target, sha, size) in enumerate(jobs, 1):
+                client.check_stop()
+                self.say(f"Downloading {number}/{len(jobs)}: {path}")
+                for attempt in range(1, 4):
+                    try:
+                        client.download(sha, target, size, self.progress.update)
+                        self.progress.file_done(size)
+                        self.log(f"Downloaded: {path}")
+                        break
+                    except Exception as error:
+                        client.check_stop()
+                        self.log(f"  {path}: {error} (try {attempt}/3)")
+                        time.sleep(2 * attempt)
+                else:
+                    failed += 1
+                    self.progress.update(0, 0)
+            self.failed = failed > 0
+            self.say(f"Download finished: {len(jobs) - failed} ok, {failed} failed.")
+        self._run(self.repo, op)
+
+    # ----- rename -----
+    def rename_selected(self):
+        if not self._ready(write=True):
+            return
+        chosen = self._selected_paths()
+        if len(chosen) != 1 or not chosen[0]:
+            messagebox.showinfo(
+                "Rename", "Select one file or folder (not the repository root).", parent=self)
+            return
+        old = chosen[0]
+        parent, _, name = old.rpartition("/")
+        new_name = simpledialog.askstring(
+            "Rename", f"New name for '{old}':", initialvalue=name, parent=self)
+        if new_name is None or new_name.strip() == name:
+            return
+        new_name = new_name.strip()
+        if (new_name in ("", ".", "..") or new_name.lower() == ".git"
+                or "/" in new_name or "\\" in new_name):
+            messagebox.showerror(
+                "Rename", "Enter a name only, without / or \\ characters.", parent=self)
+            return
+        new = f"{parent}/{new_name}" if parent else new_name
+        if new in self.entries:
+            messagebox.showerror("Rename", f"'{new}' already exists.", parent=self)
+            return
+        shown = dict(self.entries)
+        files = set(self._files_under(old, shown))
+        if any(shown[f]["type"] != "blob" for f in files):
+            messagebox.showerror(
+                "Rename", "Items containing a Git submodule cannot be renamed here.", parent=self)
+            return
+        branch = self.branch.get()
+        message = self.message.get().strip() or f"Rename {old} to {new}"
+
+        def op(client):
+            self.progress.start("Rename", 0, len(files))
+            self.progress.step = "Step 1 of 3: checking the files on GitHub"
+            head, root, latest = client.snapshot(branch)
+            if (set(self._files_under(old, latest)) != files or new in latest
+                    or any(latest[f]["sha"] != shown[f]["sha"] for f in files)):
+                raise RuntimeError("These items changed on GitHub. Press Refresh and try again.")
+            changes = []
+            for path in sorted(files):
+                entry = latest[path]
+                keep = {"mode": entry["mode"], "type": "blob"}
+                # same file content under a new path, so nothing is uploaded again
+                changes.append({"path": new + path[len(old):], "sha": entry["sha"], **keep})
+                changes.append({"path": path, "sha": None, **keep})
+            self.progress.step = "Step 2 of 3: saving the new name in one commit"
+            client.commit(branch, head, root, changes, message)
+            self.log(f"Renamed '{old}' to '{new}'.")
+            self.progress.step = "Step 3 of 3: reloading the folder list"
+            self._load_tree(client, branch)
+        self._run(self.repo, op)
+
+    # ----- delete -----
+    def delete_selected(self):
+        if not self._ready(write=True):
+            return
+        chosen = self._selected_paths()
+        if not chosen or chosen == [""]:
+            messagebox.showinfo(
+                "Delete", "Select files or folders (not the repository root).", parent=self)
+            return
+        shown = dict(self.entries)
+        files = sorted({f for top in chosen for f in self._files_under(top, shown)})
+        listing = "\n".join(files[:12]) + (f"\n…and {len(files) - 12} more" if len(files) > 12 else "")
+        branch = self.branch.get()
+        if not messagebox.askyesno(
+                "Confirm delete", f"Delete {len(files)} file(s) from branch '{branch}' "
+                f"on GitHub?\n\n{listing}", icon="warning", parent=self):
+            return
+        message = self.message.get().strip() or f"Delete {len(files)} file(s)"
+
+        def op(client):
+            self.progress.start("Delete", 0, len(files))
+            self.progress.step = "Step 1 of 3: checking the files on GitHub"
+            head, root, latest = client.snapshot(branch)
+            now = {f for top in chosen for f in self._files_under(top, latest)}
+            if now != set(files) or any(latest[f]["sha"] != shown[f]["sha"] for f in files):
+                raise RuntimeError("These items changed on GitHub. Press Refresh and try again.")
+            changes = [{"path": f, "mode": latest[f]["mode"], "type": latest[f]["type"],
+                        "sha": None} for f in files]
+            everything = len(files) == sum(e["type"] != "tree" for e in latest.values())
+            self.progress.step = f"Step 2 of 3: deleting {len(files)} file(s) in one commit"
+            client.commit(branch, head, None if everything else root, changes, message)
+            self.log(f"Deleted {len(files)} file(s) in one commit.")
+            self.progress.step = "Step 3 of 3: reloading the folder list"
+            self._load_tree(client, branch)
+        self._run(self.repo, op)
+
+    # ----- upload -----
+    def _destination(self):
+        """The selected folder, or the folder that holds the selected file."""
+        selection = self.tree.selection()
+        path = self.paths.get(selection[0], "") if selection else ""
+        if path and self.entries[path]["type"] != "tree":
+            path = path.rpartition("/")[0]
+        return path
+
+    def upload_files(self):
+        if self._ready(write=True):
+            chosen = filedialog.askopenfilenames(title="Choose files to upload")
+            if chosen:
+                self._upload([(p, os.path.basename(p)) for p in chosen])
+
+    def upload_folder(self):
+        if not self._ready(write=True):
+            return
+        chosen = filedialog.askdirectory(title="Choose a folder to upload")
+        if not chosen:
+            return
+        try:
+            files = collect_upload_files(chosen)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Cloud Files", str(error), parent=self)
+            return
+        if self.keep_folder.get():
+            name = os.path.basename(os.path.normpath(chosen))
+            if name and ":" not in name:
+                files = [(local, f"{name}/{rel}") for local, rel in files]
+        self._upload(files)
+
+    def _upload(self, files):
+        folder, branch = self._destination(), self.branch.get()
+        jobs = [(local, f"{folder}/{rel}" if folder else rel) for local, rel in files]
+        try:
+            big = [p for local, p in jobs if os.path.getsize(local) > 100 * 1024 * 1024]
+        except OSError as error:
+            messagebox.showerror("Cloud Files", str(error), parent=self)
+            return
+        if big:
+            messagebox.showerror("Cloud Files", "GitHub refuses files over 100 MB:\n"
+                                 + "\n".join(big[:10]), parent=self)
+            return
+        replaced = [p for _, p in jobs if p in self.entries]
+        question = f"Upload {len(jobs)} file(s) to '{folder or '/'}' on branch '{branch}'?"
+        if replaced:
+            question += f"\n\n{len(replaced)} existing file(s) will be replaced:\n"
+            question += "\n".join(replaced[:10])
+        if not messagebox.askyesno("Confirm upload", question, parent=self):
+            return
+        shown = dict(self.entries)
+        message = self.message.get().strip() or f"Upload {len(jobs)} file(s)"
+        repo = self.repo
+
+        def op(client):
+            self.progress.start("Upload", 0, len(jobs))
+            self.progress.step = "Checking which files need sending"
+            _head, _root, current = client.snapshot(branch)
+            sizes = {}
+            for local, path in jobs:            # total size of what really has to be sent
+                client.check_stop()
+                with open(local, "rb") as fh:
+                    content = fh.read()
+                sha = git_blob_sha(content)
+                same = current.get(path, {}).get("sha") == sha
+                sizes[path] = 0 if same or (repo, sha) in self.uploaded_blobs else len(content)
+            self.progress.start("Upload", sum(sizes.values()), len(jobs))
+            changes = []
+            for number, (local, path) in enumerate(jobs, 1):
+                client.check_stop()
+                with open(local, "rb") as fh:
+                    content = fh.read()
+                sha = git_blob_sha(content)
+                old = current.get(path)
+                if old and old["type"] == "blob" and old["sha"] == sha:
+                    self.progress.file_done(sizes[path])
+                    self.log(f"Unchanged, skipped: {path}")
+                    continue
+                if (repo, sha) not in self.uploaded_blobs:
+                    self.say(f"Uploading {number}/{len(jobs)}: {path} ({self._size(len(content))})")
+                    for attempt in range(1, 4):
+                        try:
+                            sha = client.create_blob(content, self.progress.update)
+                            break
+                        except Exception as error:
+                            client.check_stop()
+                            if attempt == 3:
+                                raise
+                            self.log(f"  {path}: {error} (retrying)")
+                            time.sleep(5 * attempt)
+                    self.uploaded_blobs.add((repo, sha))
+                mode = old["mode"] if old and old["type"] == "blob" else "100644"
+                self.progress.file_done(sizes[path])
+                changes.append({"path": path, "mode": mode, "type": "blob", "sha": sha})
+            if not changes:
+                self.say("Nothing to upload: GitHub already has these files.")
+                return
+            self.progress.step = "Files sent. Saving the commit on GitHub"
+            # read the branch again: sending files may have taken a long time
+            head, root, latest = client.snapshot(branch)
+            for change in changes:
+                path = change["path"]
+                if latest.get(path, {}).get("sha") != shown.get(path, {}).get("sha"):
+                    raise RuntimeError(f"'{path}' changed on GitHub. Press Refresh and upload again.")
+                if latest.get(path, {}).get("type", "blob") != "blob":
+                    raise RuntimeError(f"'{path}' is a folder or submodule on GitHub.")
+                parts = path.split("/")
+                for i in range(1, len(parts)):
+                    parent = "/".join(parts[:i])
+                    if latest.get(parent, {}).get("type", "tree") != "tree":
+                        raise RuntimeError(f"'{parent}' is a file on GitHub, not a folder.")
+            client.commit(branch, head, root, changes, message)
+            self.log(f"Uploaded {len(changes)} file(s) in one commit.")
+            self._load_tree(client, branch)
+        self._run(repo, op)
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("GitHub Push & Download")
-        self.geometry("900x720")
+        self.title("GitHub Push & Cloud Files")
+        self.geometry("1080x720")
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True)
         self.q = queue.Queue()
@@ -556,8 +1161,6 @@ class App(tk.Tk):
     def _build(self):
         f = ttk.Frame(self.nb, padding=10)
         self.nb.add(f, text="Push Service")
-        self.dl_tab = DownloadTab(self.nb)
-        self.nb.add(self.dl_tab, text="Download Service")
         f.columnconfigure(1, weight=1)
 
         self.repo = tk.StringVar()
@@ -567,6 +1170,8 @@ class App(tk.Tk):
         self.chunk = tk.IntVar(value=1)
         self.minutes = tk.IntVar(value=0)
         self.http11 = tk.BooleanVar(value=True)
+        self.cloud_tab = CloudTab(self.nb, self)
+        self.nb.add(self.cloud_tab, text="Cloud Files")
 
         ttk.Label(f, text="Repository folder").grid(row=0, column=0, sticky="w")
         self.repo_selector = ttk.Combobox(
@@ -576,6 +1181,8 @@ class App(tk.Tk):
         ttk.Button(f, text="Browse…", command=self.browse).grid(row=0, column=2)
         self.b_changes = ttk.Button(f, text="Review changes…", command=self.review_changes)
         self.b_changes.grid(row=0, column=3, padx=4)
+        self.b_remove_repo = ttk.Button(f, text="Remove from list", command=self.remove_repo)
+        self.b_remove_repo.grid(row=1, column=3, sticky="we", padx=4)
 
         ttk.Label(f, text="Remote").grid(row=1, column=0, sticky="w", pady=3)
         ttk.Entry(f, textvariable=self.remote, width=20).grid(row=1, column=1, sticky="w", padx=5)
@@ -599,7 +1206,7 @@ class App(tk.Tk):
         ttk.Spinbox(f, from_=0, to=1440, textvariable=self.minutes, width=8).grid(row=5, column=1, sticky="w", padx=5)
 
         opts = ttk.Frame(f)
-        opts.grid(row=6, column=0, columnspan=3, sticky="w")
+        opts.grid(row=6, column=0, columnspan=4, sticky="w")
         self.live = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text="Use HTTP/1.1 (more stable on slow connections)",
                         variable=self.http11).pack(side="left")
@@ -607,7 +1214,7 @@ class App(tk.Tk):
                         variable=self.live).pack(side="left")
 
         auth = ttk.LabelFrame(f, text="Sign-in")
-        auth.grid(row=7, column=0, columnspan=3, sticky="we", pady=6)
+        auth.grid(row=7, column=0, columnspan=4, sticky="we", pady=6)
         self.b_signin = ttk.Button(auth, text="Sign in with browser", command=self.signin)
         self.b_rename = ttk.Button(
             auth, text="Rename selected account", command=self.rename_account, state="disabled")
@@ -623,7 +1230,7 @@ class App(tk.Tk):
         self.b_split.pack(side="left", padx=4, pady=4)
 
         bar = ttk.Frame(f)
-        bar.grid(row=8, column=0, columnspan=3, sticky="we", pady=4)
+        bar.grid(row=8, column=0, columnspan=4, sticky="we", pady=4)
         self.b_start = ttk.Button(bar, text="Start / Resume", command=self.start)
         self.b_pause = ttk.Button(bar, text="Pause (after current chunk)", command=self.pause, state="disabled")
         self.b_stop = ttk.Button(bar, text="Stop now", command=self.stop_now, state="disabled")
@@ -633,21 +1240,21 @@ class App(tk.Tk):
             b.pack(side="left", padx=3)
 
         self.pb = ttk.Progressbar(f, mode="determinate", maximum=100)
-        self.pb.grid(row=9, column=0, columnspan=3, sticky="we")
+        self.pb.grid(row=9, column=0, columnspan=4, sticky="we")
         self.up = tk.StringVar(value="Uploaded: 0 MB")
         ttk.Label(f, textvariable=self.up, font=("Segoe UI", 11, "bold")).grid(
-            row=10, column=0, columnspan=3, sticky="w", pady=(4, 0))
+            row=10, column=0, columnspan=4, sticky="w", pady=(4, 0))
         self.graph = tk.Canvas(f, height=64, highlightthickness=1, highlightbackground="#bbbbbb")
-        self.graph.grid(row=11, column=0, columnspan=3, sticky="we", pady=3)
+        self.graph.grid(row=11, column=0, columnspan=4, sticky="we", pady=3)
         self.status = tk.StringVar(value="Ready.")
-        ttk.Label(f, textvariable=self.status).grid(row=12, column=0, columnspan=3, sticky="w", pady=3)
+        ttk.Label(f, textvariable=self.status).grid(row=12, column=0, columnspan=4, sticky="w", pady=3)
 
         self.logbox = scrolledtext.ScrolledText(f, height=12, state="disabled")
-        self.logbox.grid(row=13, column=0, columnspan=3, sticky="nsew")
+        self.logbox.grid(row=13, column=0, columnspan=4, sticky="nsew")
         f.rowconfigure(13, weight=1)
 
         self.idle_buttons = (self.b_start, self.b_check, self.b_signin, self.b_test,
-                             self.b_split, self.b_changes)
+                             self.b_split, self.b_changes, self.b_remove_repo)
 
     def _busy(self, busy, can_pause=False):
         for b in self.idle_buttons:
@@ -658,6 +1265,8 @@ class App(tk.Tk):
         self.b_forget.config(state="disabled" if busy or not self.accounts else "normal")
         self.account_selector.config(state="disabled" if busy else "readonly")
         self.repo_selector.config(state="disabled" if busy else "normal")
+        if hasattr(self, "cloud_tab"):
+            self.cloud_tab.set_app_busy(busy)
 
     def _load(self):
         try:
@@ -841,6 +1450,27 @@ class App(tk.Tk):
         self._select_repo_account()
         self.detect()
         self._save()
+
+    def remove_repo(self):
+        """Forget a saved repository folder. The folder and its files stay on disk."""
+        key = self._repo_key(self.repo.get())
+        remaining = [r for r in self.repos if self._repo_key(r) != key]
+        if not key or len(remaining) == len(self.repos):
+            messagebox.showinfo(
+                "Remove from list", "Choose a saved folder from the drop-down first.", parent=self)
+            return
+        if not messagebox.askyesno(
+                "Remove from list", f"Remove this folder from the list?\n\n{self.repo.get()}\n\n"
+                "Nothing is deleted from your computer or GitHub.", parent=self):
+            return
+        self.repos = remaining
+        self.repo_accounts.pop(key, None)
+        self.repo_selector["values"] = self.repos
+        self.repo.set("")
+        self.branch.set("")
+        self.remote.set("origin")
+        self._save()
+        self.status.set("Folder removed from the list.")
 
     def review_changes(self):
         if not self._validate():
