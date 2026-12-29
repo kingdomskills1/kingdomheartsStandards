@@ -15,8 +15,9 @@ the preview pane. Press Delete in the image list to remove selected files from
 the folder after confirmation; Enter confirms and Escape cancels. Appending
 images requires Windows, Microsoft Word desktop, and `pywin32`.
 
-Select a DOCX file and click **Export Text** to save its paragraphs and table
-text, in document order, to a UTF-8 `.txt` file.
+Click **DOCX to Text** to open the converter window. Choose a DOCX file and
+convert its paragraphs and table text, in document order, to a UTF-8 `.txt`
+file. The currently selected document is prefilled when available.
 
 ## Project Layout
 

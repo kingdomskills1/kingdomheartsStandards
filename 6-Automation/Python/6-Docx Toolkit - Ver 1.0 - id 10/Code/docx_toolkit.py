@@ -45,6 +45,7 @@ class HeadingGUI(tk.Tk):
         self.files = []
         self._copy_paste_window = None
         self._append_window = None
+        self._text_converter_window = None
         self._background_results = queue.Queue()
         self.copy_status = tk.StringVar(value="")
 
@@ -122,8 +123,8 @@ class HeadingGUI(tk.Tk):
 
         self.export_text_button = ttk.Button(
             frm_left_buttons,
-            text="Export\nText",
-            command=self.export_document_text,
+            text="DOCX to\nText",
+            command=self.open_text_converter,
         )
         self.export_text_button.pack(fill="x", pady=4)
 
@@ -408,6 +409,61 @@ class HeadingGUI(tk.Tk):
         self._append_window = tk.Toplevel(self)
         self._append_window.transient(self)
         AppendDocumentManager(self._append_window)
+
+    def open_text_converter(self):
+        if (
+            self._text_converter_window is not None
+            and self._text_converter_window.winfo_exists()
+        ):
+            self._text_converter_window.lift()
+            return
+
+        self._text_converter_window = tk.Toplevel(self)
+        window = self._text_converter_window
+        window.title("DOCX to Text")
+        window.geometry("560x170")
+        window.minsize(480, 150)
+        window.transient(self)
+
+        selected = self.lst_files.curselection()
+        initial_path = str(self.files[selected[0]]) if selected else ""
+        source_path = tk.StringVar(value=initial_path)
+
+        main = ttk.Frame(window, padding=16)
+        main.pack(fill="both", expand=True)
+        ttk.Label(
+            main,
+            text="Convert a Word document to a UTF-8 text file.",
+        ).pack(anchor="w", pady=(0, 10))
+
+        file_row = ttk.Frame(main)
+        file_row.pack(fill="x")
+        ttk.Label(file_row, text="DOCX file:").pack(side="left")
+        ttk.Entry(file_row, textvariable=source_path).pack(
+            side="left", fill="x", expand=True, padx=8
+        )
+
+        def choose_source():
+            path = filedialog.askopenfilename(
+                parent=window,
+                title="Select a DOCX file",
+                filetypes=[("Word documents", "*.docx")],
+            )
+            if path:
+                source_path.set(path)
+
+        ttk.Button(file_row, text="Browse...", command=choose_source).pack(side="left")
+
+        convert_button = ttk.Button(
+            main,
+            text="Convert to Text",
+            command=lambda: self.export_document_text(
+                Path(source_path.get()),
+                dialog_parent=window,
+                convert_button=convert_button,
+            ),
+        )
+        convert_button.pack(anchor="e", pady=(14, 0))
 
     def refresh_file_list(self):
         self.lst_files.delete(0, tk.END)
@@ -794,18 +850,28 @@ class HeadingGUI(tk.Tk):
             finish_saving,
         )
 
-    def export_document_text(self):
-        sel = self.lst_files.curselection()
-        if not sel:
-            messagebox.showinfo(
-                "No Document Selected",
-                "Select a DOCX file first.",
-                parent=self,
+    def export_document_text(self, source=None, dialog_parent=None, convert_button=None):
+        dialog_parent = dialog_parent or self
+        if source is None:
+            sel = self.lst_files.curselection()
+            if not sel:
+                messagebox.showinfo(
+                    "No Document Selected",
+                    "Select a DOCX file first.",
+                    parent=dialog_parent,
+                )
+                return
+            source = self.files[sel[0]]
+        elif not source.is_file() or source.suffix.lower() != ".docx":
+            messagebox.showwarning(
+                "Invalid DOCX file",
+                "Choose an existing .docx file first.",
+                parent=dialog_parent,
             )
             return
 
-        source = self.files[sel[0]]
         out_file = filedialog.asksaveasfilename(
+            parent=dialog_parent,
             title="Export Document Text",
             initialdir=str(source.parent),
             initialfile=f"{source.stem}.txt",
@@ -816,21 +882,28 @@ class HeadingGUI(tk.Tk):
             return
 
         destination = Path(out_file)
-        self.export_text_button.configure(state="disabled")
+        button = convert_button or self.export_text_button
+        button.configure(state="disabled")
 
         def finish_export(_result, error):
-            self.export_text_button.configure(state="normal")
+            if button.winfo_exists():
+                button.configure(state="normal")
+            result_parent = (
+                dialog_parent
+                if dialog_parent.winfo_exists()
+                else self
+            )
             if error is not None:
                 messagebox.showerror(
                     "Export failed",
                     str(error),
-                    parent=self,
+                    parent=result_parent,
                 )
                 return
             messagebox.showinfo(
                 "Exported",
                 f"Document text saved to:\n{destination}",
-                parent=self,
+                parent=result_parent,
             )
 
         self._run_in_background(
