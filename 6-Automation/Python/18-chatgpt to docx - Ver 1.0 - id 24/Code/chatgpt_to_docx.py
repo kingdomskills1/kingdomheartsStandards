@@ -1366,6 +1366,14 @@ _WIDGET_TEXT_RE = re.compile(
     r"<(title|text|badge)(\s+[^<>]*?)\s*>(.*?)</\1\s*>",
     re.IGNORECASE | re.DOTALL,
 )
+_MATH_WIDGET_RE = re.compile(
+    r"<math\b(?P<attributes>.*?)\s*/>",
+    re.IGNORECASE | re.DOTALL,
+)
+_MATH_RAW_VALUE_RE = re.compile(
+    r"\bvalue\s*=\s*\{\s*String\.raw`(?P<expression>.*?)`\s*\}",
+    re.DOTALL,
+)
 _LAYOUT_TAG_RE = re.compile(r"</?(?:box|row|divider|grid-item|grid)\b[^>]*?/?>", re.IGNORECASE)
 _WIDGET_SIZES_PT = {
     "title": {"xs": 11, "sm": 12, "md": 14, "lg": 16, "xl": 20, "2xl": 24, "3xl": 28},
@@ -1424,6 +1432,46 @@ def _normalize_widget_text(text):
     return "".join(parts)
 
 
+def _normalize_math_widgets(text):
+    """Convert static JSX math widgets into supported LaTeX delimiters."""
+    parts = re.split(r"(```.*?```)", text, flags=re.DOTALL)
+    for position in range(0, len(parts), 2):
+        def replace_widget(match):
+            value = _MATH_RAW_VALUE_RE.search(match.group("attributes"))
+            if value is None:
+                return match.group()
+
+            expression = re.sub(
+                r"\\\\(?=[A-Za-z,;!])",
+                lambda _match: "\\",
+                value.group("expression"),
+            )
+            block = re.search(
+                r"(?<![\w-])block(?:\s*=\s*(?:true|\{\s*true\s*\}))?(?=\s|$)",
+                match.group("attributes"),
+                re.IGNORECASE,
+            )
+            if block:
+                return f"\n\\[\n{expression}\n\\]\n"
+            return rf"\({expression}\)"
+
+        parts[position] = _MATH_WIDGET_RE.sub(replace_widget, parts[position])
+    return "".join(parts)
+
+
+_LEARNING_VIZ_RE = re.compile(
+    r"<LearningViz\b[^>]*>(.*?)</LearningViz\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _normalize_learning_viz(text):
+    return _LEARNING_VIZ_RE.sub(
+        lambda match: r"\(" + re.sub(r"\s+", " ", match.group(1)).strip() + r"\)",
+        text,
+    )
+
+
 _EXERCISES_DECLARATION_RE = re.compile(
     r"\{@body\s+const\s+exercises\s*=\s*\[(?P<items>.*?)^\s*\]\s*\}",
     re.MULTILINE | re.DOTALL,
@@ -1438,6 +1486,36 @@ _EXERCISE_STATE_RE = re.compile(
     r"\{@body\s+const\s+\[revealed,\s*setRevealed\]\s*=\s*DIL\.useState\(\[\]\)\s*\}"
 )
 _BOX_TAG_RE = re.compile(r"</?box\b[^>]*>", re.IGNORECASE)
+_LIST_WIDGET_RE = re.compile(
+    r"<list\b(?P<attributes>[^>]*)>(?P<content>.*?)</list\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_LIST_ITEM_WIDGET_RE = re.compile(
+    r"<list-item\b[^>]*>(.*?)</list-item\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_RADIO_GROUP_WIDGET_RE = re.compile(
+    r"<radio-group\b.*?</radio-group\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_RADIO_OPTION_WIDGET_RE = re.compile(
+    r"<radio(?=[\s>])[^>]*>(.*?)</radio\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_BUTTON_WIDGET_RE = re.compile(
+    r"<button\b.*?</button\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_QUIZ_STATE_RE = re.compile(
+    r"(?m)^\s*\{@body\s+const\s+\[[^\]]+\]\s*=\s*DIL\.useState\([^)]*\)\s*\}\s*$"
+)
+_QUIZ_FEEDBACK_RE = re.compile(
+    r"\{#if\s+checked\s*\}\s*"
+    r"\{#if\s+(?P<condition>[^{}]+)\s*\}\s*"
+    r"(?P<correct>.*?)\s*\{:else\s*\}\s*"
+    r"(?P<incorrect>.*?)\s*\{/if\s*\}\s*\{/if\s*\}",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _normalize_exercise_widgets(text):
@@ -1499,6 +1577,76 @@ def _normalize_exercise_widgets(text):
             + text[component_end:]
         )
         search_from = declaration.start() + len("\n".join(rendered).rstrip())
+
+
+def _normalize_list_widgets(text):
+    """Convert static JSX list widgets into Markdown lists."""
+    parts = re.split(r"(```.*?```)", text, flags=re.DOTALL)
+    for position in range(0, len(parts), 2):
+        def replace_list(match):
+            marker = (_widget_attribute(match.group("attributes"), "marker") or "").lower()
+            numbered = marker in {"number", "numeric"}
+            item_number = 0
+
+            def replace_item(item):
+                nonlocal item_number
+                content = item.group(1).strip()
+                if not content:
+                    return ""
+                item_number += 1
+                prefix = f"{item_number}. " if numbered else "- "
+                return f"{prefix}{content}\n"
+
+            content = _LIST_ITEM_WIDGET_RE.sub(replace_item, match.group("content"))
+            if not item_number:
+                return match.group()
+            return "\n" + content.strip() + "\n"
+
+        parts[position] = _LIST_WIDGET_RE.sub(replace_list, parts[position])
+    return "".join(parts)
+
+
+def _normalize_static_quiz_widgets(text):
+    """Render supported interactive radio questions as static questions and answers."""
+    parts = re.split(r"(```.*?```)", text, flags=re.DOTALL)
+    for position in range(0, len(parts), 2):
+        segment = _QUIZ_STATE_RE.sub("", parts[position])
+
+        def replace_radio_group(match):
+            options = [
+                option.group(1).strip()
+                for option in _RADIO_OPTION_WIDGET_RE.finditer(match.group())
+                if option.group(1).strip()
+            ]
+            if not options:
+                return match.group()
+            return "Choose one:\n" + "\n".join(f"- {option}" for option in options) + "\n"
+
+        segment = _RADIO_GROUP_WIDGET_RE.sub(replace_radio_group, segment)
+        segment = _BUTTON_WIDGET_RE.sub("", segment)
+
+        def replace_feedback(match):
+            answers = re.findall(
+                r"\banswer\s*===?\s*['\"]([^'\"]+)['\"]",
+                match.group("condition"),
+            )
+            if not answers:
+                return match.group()
+            correct = re.sub(
+                r"<badge\b[^>]*>.*?</badge\s*>",
+                "",
+                match.group("correct"),
+                flags=re.IGNORECASE | re.DOTALL,
+            ).strip()
+            return (
+                "Correct answers: "
+                + ", ".join(answers)
+                + ".\n\n"
+                + correct
+            )
+
+        parts[position] = _QUIZ_FEEDBACK_RE.sub(replace_feedback, segment)
+    return "".join(parts)
 
 
 _BADGE_STYLES = {  # color name -> (text color, background fill)
@@ -1660,6 +1808,20 @@ def default_output_path(text, desktop=None):
 
 def _math_element(tag):
     return OxmlElement(f"m:{tag}")
+
+
+def _math_bar(expression):
+    over = _math_element("bar")
+    properties = _math_element("barPr")
+    position = _math_element("pos")
+    position.set(f"{{{_MATH_NS}}}val", "top")
+    properties.append(position)
+    properties.append(_math_ctrl_pr())
+    over.append(properties)
+    body = _math_element("e")
+    _append_script_content(body, expression)
+    over.append(body)
+    return over
 
 
 def _math_rpr():
@@ -1889,6 +2051,12 @@ class _MathParser:
         "pm": "±",
         "quad": "\u2003",
         "qquad": "\u2003\u2003",
+        "big": "",
+        "Big": "",
+        "bigg": "",
+        "Bigg": "",
+        "hline": "",
+        "smash": "",
         "le": "≤",
         "leq": "≤",
         "ge": "≥",
@@ -2054,6 +2222,7 @@ class _MathParser:
             r"^{\\degree}",
             expression,
         )
+        expression = re.sub(r"\\\\", "\ue000", expression)
         self.tokens = re.findall(self.TOKEN_RE, expression)
         self.position = 0
 
@@ -2217,6 +2386,108 @@ class _MathParser:
                         _append_script_content(row, row_node)
                     array.append(row)
                 return array
+            if command == "begin":
+                while (
+                    self.position < len(self.tokens)
+                    and self.tokens[self.position].isspace()
+                ):
+                    self.position += 1
+                environment = ""
+                if (
+                    self.position < len(self.tokens)
+                    and self.tokens[self.position] == "{"
+                ):
+                    environment_node = self._group()
+                    environment = "".join(
+                        text.text or ""
+                        for text in environment_node.iter(f"{{{_MATH_NS}}}t")
+                    )
+                if environment in {"aligned", "align", "align*", "alignedat"}:
+                    rows = []
+                    current_row = []
+                    cell_tokens = []
+                    current_row_has_hline = False
+                    while self.position < len(self.tokens):
+                        token = self.tokens[self.position]
+                        self.position += 1
+                        if token.isspace():
+                            continue
+                        if token == "&":
+                            current_row.append(cell_tokens)
+                            cell_tokens = []
+                        elif token == "\ue000":
+                            current_row.append(cell_tokens)
+                            rows.append((current_row, current_row_has_hline))
+                            current_row = []
+                            cell_tokens = []
+                            current_row_has_hline = False
+                        elif token == "\\hline":
+                            current_row_has_hline = True
+                        elif token == "\\end":
+                            if cell_tokens or current_row:
+                                current_row.append(cell_tokens)
+                                rows.append((current_row, current_row_has_hline))
+                            while (
+                                self.position < len(self.tokens)
+                                and self.tokens[self.position].isspace()
+                            ):
+                                self.position += 1
+                            if (
+                                self.position < len(self.tokens)
+                                and self.tokens[self.position] == "{"
+                            ):
+                                self._group()
+                            break
+                        else:
+                            cell_tokens.append(token)
+
+                    column_count = max(
+                        (len(row) for row, _has_hline in rows),
+                        default=1,
+                    )
+                    matrix = _math_element("m")
+                    properties = _math_element("mPr")
+                    column_groups = _math_element("mcs")
+                    for column_index in range(column_count):
+                        column = _math_element("mc")
+                        column_properties = _math_element("mcPr")
+                        count = _math_element("count")
+                        count.set(f"{{{_MATH_NS}}}val", "1")
+                        column_properties.append(count)
+                        justification = _math_element("mcJc")
+                        justification.set(
+                            f"{{{_MATH_NS}}}val",
+                            "right" if column_index % 2 == 0 else "left",
+                        )
+                        column_properties.append(justification)
+                        column.append(column_properties)
+                        column_groups.append(column)
+                    properties.append(column_groups)
+                    matrix.append(properties)
+                    for row_cells, has_hline in rows:
+                        row = _math_element("mr")
+                        for cell_index, cell_tokens in enumerate(row_cells):
+                            cell = _math_element("e")
+                            cell_math = _MathParser("".join(cell_tokens)).parse()
+                            cell_nodes = list(cell_math)
+                            if not cell_nodes:
+                                # Word renders genuinely empty matrix cells as dotted placeholders.
+                                cell.append(_math_run("\u200b"))
+                            for node in cell_nodes:
+                                cell.append(node)
+                            if has_hline and cell_index == len(row_cells) - 1:
+                                contents = _math_element("e")
+                                for node in list(cell):
+                                    contents.append(node)
+                                cell.append(_math_bar(contents))
+                            row.append(cell)
+                        for _ in range(column_count - len(row_cells)):
+                            cell = _math_element("e")
+                            cell.append(_math_run("\u200b"))
+                            row.append(cell)
+                        matrix.append(row)
+                    return matrix
+                return _math_run(environment)
             if command in {"left", "right", "middle"}:
                 if self.position < len(self.tokens):
                     delimiter = self.tokens[self.position]
@@ -2253,17 +2524,7 @@ class _MathParser:
                 accent.append(expression)
                 return accent
             if command == "overline":
-                over = _math_element("bar")
-                properties = _math_element("barPr")
-                position = _math_element("pos")
-                position.set(f"{{{_MATH_NS}}}val", "top")
-                properties.append(position)
-                properties.append(_math_ctrl_pr())
-                over.append(properties)
-                expression = _math_element("e")
-                _append_script_content(expression, self._script_argument())
-                over.append(expression)
-                return over
+                return _math_bar(self._script_argument())
             if command == "sqrt":
                 radicand = self._group()
                 radical = _math_element("rad")
@@ -3443,6 +3704,35 @@ def _apply_list_number_id(paragraph, num_id):
     num_pr.get_or_add_numId().val = num_id
 
 
+def _next_content_is_display_math(lines, start_index):
+    for line in lines[start_index + 1:]:
+        stripped = line.strip()
+        if not stripped or re.fullmatch(
+            r"</?(?:box|row|divider|grid-item|grid)\b[^<>]*?/?>",
+            stripped,
+            re.IGNORECASE,
+        ):
+            continue
+        return stripped in {r"\[", "$$"} or bool(
+            re.fullmatch(r"\\\[(.+?)\\\]", stripped)
+        )
+    return False
+
+
+def _next_content_is_widget_text(lines, start_index):
+    for line in lines[start_index + 1:]:
+        stripped = line.strip()
+        if not stripped or re.fullmatch(
+            r"</?(?:box|row|divider|grid-item|grid)\b[^<>]*?/?>",
+            stripped,
+            re.IGNORECASE,
+        ):
+            continue
+        widget = _WIDGET_TEXT_RE.fullmatch(stripped)
+        return widget is not None and widget.group(1).lower() == "text"
+    return False
+
+
 def _add_response_text(
     document,
     text,
@@ -3452,7 +3742,11 @@ def _add_response_text(
     code_screenshots=(),
 ):
     text = _replace_entity_tags(text)
+    text = _normalize_math_widgets(text)
     text = _normalize_exercise_widgets(text)
+    text = _normalize_list_widgets(text)
+    text = _normalize_static_quiz_widgets(text)
+    text = _normalize_learning_viz(text)
     text = _normalize_widget_text(text)
     table_screenshots = list(table_screenshots)
     code_screenshots = list(code_screenshots)
@@ -3569,12 +3863,17 @@ def _add_response_text(
 
         widget = _WIDGET_TEXT_RE.fullmatch(stripped)
         if widget:
-            _add_widget_text(
+            paragraph = _add_widget_text(
                 document,
                 widget.group(1),
                 widget.group(2),
                 widget.group(3),
             )
+            if (
+                widget.group(1).lower() == "text"
+                and _next_content_is_display_math(lines, index)
+            ):
+                paragraph.paragraph_format.keep_with_next = True
             index += 1
             continue
         if re.match(r"^(---+|___+|\*\*\*+)\s*$", stripped):
@@ -3596,6 +3895,11 @@ def _add_response_text(
                 index += 1
             equation = " ".join(equation_lines)
             paragraph = document.add_paragraph()
+            paragraph.paragraph_format.keep_together = True
+            paragraph.paragraph_format.keep_with_next = (
+                _next_content_is_display_math(lines, index - 1)
+                or _next_content_is_widget_text(lines, index - 1)
+            )
             if equation:
                 _add_math(paragraph, equation, display=True)
             continue
@@ -3722,6 +4026,8 @@ def _add_response_text(
                 heading_level,
             ):
                 _add_pasted_text(document, heading_content)
+                if heading_content:
+                    document.paragraphs[-1].paragraph_format.keep_with_next = True
         elif numbered_section_heading:
             list_num_id = None  # next numbered list restarts at 1
             heading_level = _numbered_heading_level(
@@ -3735,6 +4041,8 @@ def _add_response_text(
                 heading_level,
             ):
                 _add_pasted_text(document, heading_content)
+                if heading_content:
+                    document.paragraphs[-1].paragraph_format.keep_with_next = True
         elif bullet:
             paragraph = document.add_paragraph(style="List Bullet")
             _add_inline_runs(paragraph, bullet.group(1))
@@ -3752,9 +4060,16 @@ def _add_response_text(
             inline_display = re.fullmatch(r"\\\[(.+?)\\\]", stripped)
             paragraph = document.add_paragraph()
             if inline_display:
+                paragraph.paragraph_format.keep_together = True
+                paragraph.paragraph_format.keep_with_next = (
+                    _next_content_is_display_math(lines, index)
+                    or _next_content_is_widget_text(lines, index)
+                )
                 _add_math(paragraph, inline_display.group(1), display=True)
             else:
                 _add_inline_runs(paragraph, line)
+                if _next_content_is_display_math(lines, index):
+                    paragraph.paragraph_format.keep_with_next = True
         index += 1
 
 
