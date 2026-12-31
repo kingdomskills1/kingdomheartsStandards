@@ -2128,6 +2128,9 @@ class _MathParser:
         "mapsto": "↦",
         "implies": "⟹",
         "iff": "⟺",
+        "Longrightarrow": "⟹",
+        "longrightarrow": "⟶",
+        "Longleftrightarrow": "⟺",
         "langle": "⟨",
         "rangle": "⟩",
         "lceil": "⌈",
@@ -2191,6 +2194,20 @@ class _MathParser:
         "bigoplus", "bigotimes", "coprod",
     }
 
+    MATRIX_ENVIRONMENTS = {
+        "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix",
+        "smallmatrix", "array", "cases",
+    }
+
+    MATRIX_DELIMITERS = {
+        "pmatrix": ("(", ")"),
+        "bmatrix": ("[", "]"),
+        "Bmatrix": ("{", "}"),
+        "vmatrix": ("|", "|"),
+        "Vmatrix": ("‖", "‖"),
+        "cases": ("{", ""),
+    }
+
     NOT_RELATIONS = {
         "subset": "⊄",
         "subseteq": "⊈",
@@ -2222,7 +2239,9 @@ class _MathParser:
             r"^{\\degree}",
             expression,
         )
-        expression = re.sub(r"\\\\", "\ue000", expression)
+        expression = re.sub(
+            r"\\\\(?:\[\s*-?[\d.]+\s*(?:pt|em|ex|mm|cm)\s*\])?", "\ue000", expression
+        )
         self.tokens = re.findall(self.TOKEN_RE, expression)
         self.position = 0
 
@@ -2278,7 +2297,7 @@ class _MathParser:
         self.position += 1
         rows = []
         while True:
-            rows.append(_merge_nary_bodies(self._sequence({"}", "\\\\"})))
+            rows.append(_merge_nary_bodies(self._sequence({"}", "\ue000"})))
             if self.position >= len(self.tokens):
                 break
             token = self.tokens[self.position]
@@ -2303,6 +2322,14 @@ class _MathParser:
                 )
                 return _math_run(token[0])
         return self._group()
+
+    def _limit(self, base, label, below):
+        limit = _math_element("limLow" if below else "limUpp")
+        for tag, content in (("e", base), ("lim", label)):
+            part = _math_element(tag)
+            _append_script_content(part, content)
+            limit.append(part)
+        return limit
 
     def _atom(self):
         if self.position >= len(self.tokens):
@@ -2402,7 +2429,18 @@ class _MathParser:
                         text.text or ""
                         for text in environment_node.iter(f"{{{_MATH_NS}}}t")
                     )
-                if environment in {"aligned", "align", "align*", "alignedat"}:
+                aligned_environment = environment in {
+                    "aligned", "align", "align*", "alignedat",
+                }
+                if aligned_environment or environment in self.MATRIX_ENVIRONMENTS:
+                    if environment in {"array", "alignedat"}:
+                        while (
+                            self.position < len(self.tokens)
+                            and self.tokens[self.position].isspace()
+                        ):
+                            self.position += 1
+                        if self.tokens[self.position : self.position + 1] == ["{"]:
+                            self._group()  # column spec such as {cc|c}
                     rows = []
                     current_row = []
                     cell_tokens = []
@@ -2411,6 +2449,8 @@ class _MathParser:
                         token = self.tokens[self.position]
                         self.position += 1
                         if token.isspace():
+                            if cell_tokens:
+                                cell_tokens.append(token)
                             continue
                         if token == "&":
                             current_row.append(cell_tokens)
@@ -2441,6 +2481,9 @@ class _MathParser:
                         else:
                             cell_tokens.append(token)
 
+                    if not rows:
+                        rows.append(([[]], False))
+
                     column_count = max(
                         (len(row) for row, _has_hline in rows),
                         default=1,
@@ -2457,7 +2500,11 @@ class _MathParser:
                         justification = _math_element("mcJc")
                         justification.set(
                             f"{{{_MATH_NS}}}val",
-                            "right" if column_index % 2 == 0 else "left",
+                            (
+                                "right" if column_index % 2 == 0 else "left"
+                            ) if aligned_environment else (
+                                "left" if environment == "cases" else "center"
+                            ),
                         )
                         column_properties.append(justification)
                         column.append(column_properties)
@@ -2486,6 +2533,23 @@ class _MathParser:
                             cell.append(_math_run("\u200b"))
                             row.append(cell)
                         matrix.append(row)
+                    delimiters = self.MATRIX_DELIMITERS.get(environment)
+                    if delimiters is not None:
+                        delimiter = _math_element("d")
+                        properties = _math_element("dPr")
+                        for tag, value in (
+                            ("begChr", delimiters[0]),
+                            ("endChr", delimiters[1]),
+                        ):
+                            character = _math_element(tag)
+                            character.set(f"{{{_MATH_NS}}}val", value)
+                            properties.append(character)
+                        properties.append(_math_ctrl_pr())
+                        delimiter.append(properties)
+                        contents = _math_element("e")
+                        contents.append(matrix)
+                        delimiter.append(contents)
+                        return delimiter
                     return matrix
                 return _math_run(environment)
             if command in {"left", "right", "middle"}:
@@ -2501,7 +2565,67 @@ class _MathParser:
                         )
                     return _math_run(delimiter)
                 return _math_run("")
-            if command == "frac":
+            if command in {"displaystyle", "textstyle", "scriptstyle"}:
+                return _math_run("")
+            if command == "color":
+                self._group()  # drop the colour name
+                return _math_run("")
+            if command == "textcolor":
+                self._group()
+                return self._group()
+            if command == "binom" or command in {"dbinom", "tbinom"}:
+                fraction = _math_element("f")
+                properties = _math_element("fPr")
+                kind = _math_element("type")
+                kind.set(f"{{{_MATH_NS}}}val", "noBar")
+                properties.append(kind)
+                fraction.append(properties)
+                for tag in ("num", "den"):
+                    part = _math_element(tag)
+                    _append_script_content(part, self._fraction_argument())
+                    fraction.append(part)
+                delimiter = _math_element("d")
+                body = _math_element("e")
+                body.append(fraction)
+                delimiter.append(body)
+                return delimiter
+            if command == "underline":
+                bar = _math_bar(self._script_argument())
+                bar.find(f"{{{_MATH_NS}}}barPr/{{{_MATH_NS}}}pos").set(
+                    f"{{{_MATH_NS}}}val", "bot"
+                )
+                return bar
+            if command in {"overset", "stackrel", "underset"}:
+                label = self._group()
+                base = self._group()
+                return self._limit(base, label, command == "underset")
+            if command in {"xrightarrow", "xleftarrow"}:
+                label = self._group()
+                arrow = "→" if command == "xrightarrow" else "←"
+                return self._limit(_math_run(arrow), label, False)
+            if command in {"underbrace", "overbrace"}:
+                below = command == "underbrace"
+                brace = _math_element("groupChr")
+                properties = _math_element("groupChrPr")
+                for tag, value in (
+                    ("chr", "⏟" if below else "⏞"),
+                    ("pos", "bot" if below else "top"),
+                    ("vertJc", "top" if below else "bot"),
+                ):
+                    node = _math_element(tag)
+                    node.set(f"{{{_MATH_NS}}}val", value)
+                    properties.append(node)
+                brace.append(properties)
+                body = _math_element("e")
+                _append_script_content(body, self._group())
+                brace.append(body)
+                if self.tokens[self.position : self.position + 1] == [
+                    "_" if below else "^"
+                ]:
+                    self.position += 1
+                    return self._limit(brace, self._script_argument(), below)
+                return brace
+            if command in {"frac", "dfrac", "tfrac", "cfrac"}:
                 numerator = self._fraction_argument()
                 denominator = self._fraction_argument()
                 fraction = _math_element("f")
@@ -2526,6 +2650,16 @@ class _MathParser:
             if command == "overline":
                 return _math_bar(self._script_argument())
             if command == "sqrt":
+                while (
+                    self.position < len(self.tokens)
+                    and self.tokens[self.position].isspace()
+                ):
+                    self.position += 1
+                degree_nodes = []
+                if self.tokens[self.position : self.position + 1] == ["["]:
+                    self.position += 1
+                    degree_nodes = self._sequence("]")
+                    self.position += 1
                 radicand = self._group()
                 radical = _math_element("rad")
                 properties = _math_element("radPr")
@@ -2534,9 +2668,13 @@ class _MathParser:
                     "{http://schemas.openxmlformats.org/officeDocument/2006/math}val",
                     "1",
                 )
-                properties.append(degree_hidden)
+                if not degree_nodes:
+                    properties.append(degree_hidden)
                 radical.append(properties)
-                radical.append(_math_element("deg"))
+                degree = _math_element("deg")
+                for node in degree_nodes:
+                    _append_script_content(degree, node)
+                radical.append(degree)
                 expression = _math_element("e")
                 _append_script_content(expression, radicand)
                 radical.append(expression)
@@ -2649,6 +2787,8 @@ class _MathParser:
             if command in self.COMMANDS:
                 return _math_run(self.COMMANDS[command])
             return _math_run(command)
+        if token == "\ue000":
+            return _math_run(" ")
         if token == "-":
             return _math_run("\u2212")
         return _math_run(token)
@@ -2665,7 +2805,9 @@ class _MathParser:
             token = self.tokens[self.position]
             if token in closings:
                 break
-            if token.isspace() and not preserve_whitespace:
+            if token in {"\\limits", "\\nolimits"} or (
+                token.isspace() and not preserve_whitespace
+            ):
                 self.position += 1
                 continue
             if token in {"^", "_"} and nodes:
@@ -2742,8 +2884,36 @@ class _MathParser:
         return expression
 
 
+_MATH_ARGUMENT_OWNERS = {
+    "acc", "bar", "borderBox", "box", "d", "eqArr", "func", "groupChr",
+    "limLow", "limUpp", "mr", "nary", "phant", "rad", "sPre", "sSub",
+    "sSubSup", "sSup",
+}
+
+
+def _unwrap_stray_arguments(math):
+    """Remove m:e wrappers left behind by {...} groups.
+
+    m:e is only valid inside structures such as scripts,
+    delimiters or matrix rows. Anywhere else Word refuses to open the file.
+    """
+    allowed = {f"{{{_MATH_NS}}}{name}" for name in _MATH_ARGUMENT_OWNERS}
+    for element in list(math.iter(f"{{{_MATH_NS}}}e")):
+        parent = element.getparent()
+        if parent is None or parent.tag in allowed:
+            continue
+        for child in list(element):
+            element.addprevious(child)
+        parent.remove(element)
+    # A matrix cell holding only {} is now empty; Word would draw a dotted box.
+    for cell in math.findall(f".//{{{_MATH_NS}}}mr/{{{_MATH_NS}}}e"):
+        if not len(cell):
+            cell.append(_math_run("\u200b"))
+
+
 def _add_math(paragraph, expression, display=False, alignment=None):
     math = _MathParser(expression).parse()
+    _unwrap_stray_arguments(math)
     _normalize_nary(math)
     if display:
         display_math = _math_element("oMathPara")
